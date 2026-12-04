@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import { AppError, decode, encode, hash, stamp } from './io.mjs';
 import { isImportedTextPath } from './text-import.mjs';
 
@@ -35,6 +36,113 @@ export function findWorkspaceFiles(workspace, query) {
   }).slice(0, 15).map(doc => workspaceFileInfo(workspace, doc));
 }
 
+const inventoryArchives = new Set(['_archive', '90-历史归档']);
+const ignoredInventoryNames = new Set([...inventoryArchives, '80-工程与工具', '_小说管理程序',
+  '_tools', 'node_modules', 'test-output']);
+const materialFile = /\.(?:md|txt|docx?|rtf|odt|pdf|html?|svg|png|jpe?g|webp|csv|xlsx?)$/iu;
+const readableMaterial = /\.(?:md|txt|svg|csv)$/iu;
+const inventoryKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
+const ignoredInventoryName = name => name.startsWith('.') || ignoredInventoryNames.has(name.toLowerCase());
+const managedInternals = new Set(['缓存', '共写', '共写输入', '创作任务', '历史', '草稿恢复', '草稿修改痕迹',
+  '场景义务', '稿件核对', '关系', '记忆', '阶段讨论', '全书核对', '人物进展', '任务', '事件', '事件索引.md',
+  '外部资料备份', '修订建议', '义务核对', '资料', '资料候选', 'project.json', 'workspace.lock']);
+
+function materialPath(workspace, relative) {
+  const normalized = typeof relative === 'string' ? relative.trim().replaceAll('\\', '/') : null;
+  const parts = normalized === '' ? [] : normalized?.split('/');
+  if (!parts || parts.some(part => !part || /[:<>?"|*\p{Cc}]/u.test(part) || part.endsWith('.') ||
+      part.endsWith(' ') || ignoredInventoryName(part))) {
+    throw new AppError('PATH', '请使用当前作品内的相对目录，留空可清点作品根目录。');
+  }
+  if (inventoryKey(parts[0] || '') === inventoryKey(workspace.store.management) &&
+      managedInternals.has((parts[1] || '').toLowerCase())) {
+    throw new AppError('PATH', '这是章间的内部存储。请通过工作台对应功能查看记录。');
+  }
+  return normalized;
+}
+
+async function actualMaterialPath(workspace, relative, directory) {
+  const absolute = await workspace.store.resolve(relative);
+  const stat = await fs.lstat(absolute);
+  if (stat.isSymbolicLink() || !(directory ? stat.isDirectory() : stat.isFile()) ||
+      inventoryKey(await fs.realpath(absolute)) !== inventoryKey(absolute)) {
+    throw new AppError('PATH', '请选择作品内的实际资料路径。');
+  }
+  return { absolute, stat };
+}
+
+export async function listWorkspaceDirectory(workspace, { folder = '', offset = 0 } = {}) {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new AppError('VALIDATION', '目录翻页位置无效。');
+  const normalized = materialPath(workspace, folder);
+  const prefix = normalized ? `${normalized}/` : '';
+  const managedName = inventoryKey(workspace.store.management);
+  const managementRoot = inventoryKey(normalized) === managedName;
+  const docs = visibleDocuments(workspace);
+  const registered = new Map(docs.map(doc => [inventoryKey(doc.path), doc]));
+  const knownPaths = new Set(workspace.documents.map(doc => inventoryKey(doc.path)));
+  const entries = [];
+  const excluded = new Map();
+  function exclude(reason, name) {
+    const item = excluded.get(reason) || { reason, count: 0, names: [] };
+    item.count++;
+    if (name) item.names.push(name);
+    excluded.set(reason, item);
+  }
+
+  const { absolute } = await actualMaterialPath(workspace, normalized, true);
+  for (const item of await fs.readdir(absolute, { withFileTypes: true })) {
+      const nameKey = item.name.toLowerCase();
+      if (inventoryArchives.has(nameKey)) { exclude('历史归档和备份', item.name); continue; }
+      if (item.isSymbolicLink()) { exclude('目录链接或文件链接'); continue; }
+      if (item.name.startsWith('.')) { exclude('隐藏项目'); continue; }
+      if (ignoredInventoryNames.has(nameKey)) { exclude('工具、程序或测试目录', item.name); continue; }
+      if (managementRoot && managedInternals.has(nameKey)) { exclude('章间内部记录和缓存', item.name); continue; }
+      const relative = prefix + item.name;
+      if (item.isDirectory()) {
+        entries.push({ type: 'directory', name: item.name, path: relative });
+        continue;
+      }
+      const doc = registered.get(inventoryKey(relative));
+      if (!item.isFile() || !doc && !materialFile.test(item.name)) { exclude('非资料文件'); continue; }
+      if (!doc && knownPaths.has(inventoryKey(relative))) { exclude('当前视图隐藏的登记文件'); continue; }
+      entries.push(doc ? { type: 'file', name: item.name, registered: true, ...workspaceFileInfo(workspace, doc) }
+        : { type: 'file', name: item.name, path: relative, registered: false, readable: readableMaterial.test(item.name) });
+  }
+  entries.sort((a, b) => Number(a.type === 'file') - Number(b.type === 'file') ||
+    a.name.localeCompare(b.name, 'zh-Hans', { numeric: true }));
+  const folders = entries.filter(entry => entry.type === 'directory').length;
+  const unregistered = entries.filter(entry => entry.registered === false).length;
+  const exclusions = [...excluded.values()];
+  const limit = 40;
+  return { folder: normalized, scope: 'current_project_materials',
+    scopeNote: managementRoot ? '清点此目录和资料子目录的实存文件，区分已登记和未登记。内部记录列在排除项。'
+      : '此处清点当前作品的创作资料。排除项及其理由见 excluded。',
+    total: entries.length, folders, files: entries.length - folders, unregistered,
+    omitted: exclusions.reduce((sum, row) => sum + row.count, 0), excluded: exclusions, offset,
+    entries: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
+}
+
+export async function readWorkspaceMaterial(workspace, { path, offset = 0, sourceHash }) {
+  const relative = materialPath(workspace, path);
+  if (!readableMaterial.test(relative) || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new AppError('VALIDATION', '请选择 Markdown、TXT、CSV 或 SVG 资料，并使用有效的续读位置。');
+  }
+  const { absolute, stat } = await actualMaterialPath(workspace, relative, false);
+  const limit = 2 * 1024 * 1024;
+  if (stat.size > limit) throw new AppError('VALIDATION', '这份资料超过当前工具的 2 MiB 读取上限。');
+  const bytes = await fs.readFile(absolute);
+  if (bytes.length > limit) throw new AppError('VALIDATION', '这份资料超过当前工具的 2 MiB 读取上限。');
+  const current = hash(bytes);
+  if (sourceHash && sourceHash !== current) throw new AppError('CONFLICT', '原件已更新，请从开头重新读取。');
+  const { text } = decode(bytes);
+  const svg = /\.svg$/iu.test(relative);
+  const end = Math.min(text.length, offset + (svg ? 7000 : 14000));
+  const labels = svg && offset === 0 ? [...text.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/giu)]
+    .slice(0, 100).map(match => match[1].replace(/<[^>]*>/gu, '').replace(/\s+/gu, ' ').trim().slice(0, 160)).filter(Boolean) : [];
+  return { result: { path: relative, sourceHash: current, format: svg ? 'svg' : 'text', labels,
+    excerpt: text.slice(offset, end), offset, nextOffset: end < text.length ? end : null }, svg: svg && offset === 0 ? bytes : null };
+}
+
 async function currentDocument(workspace, documentId, sourceHash, check) {
   const registered = workspaceFile(workspace, documentId);
   if (!registered || !check(registered)) throw new AppError('READ_ONLY', '文件当前不可修改，请核对文件类型和状态');
@@ -46,7 +154,11 @@ async function currentDocument(workspace, documentId, sourceHash, check) {
 
 export async function prepareWorkspaceEdit(workspace, { documentId, sourceHash, edits, selection }) {
   const document = await currentDocument(workspace, documentId, sourceHash, doc => doc.kind === 'draft' && !doc.readOnly);
-  if (!Array.isArray(edits) || !edits.length || edits.length > 12) throw new AppError('VALIDATION', '请选择 1–12 处草稿修改');
+  return { type: 'edit', ...pinned(document), ...(selection ? { selection } : {}), edits: normalizeEdits(document, edits, selection) };
+}
+
+function normalizeEdits(document, edits, selection) {
+  if (!Array.isArray(edits) || !edits.length || edits.length > 12) throw new AppError('VALIDATION', '请选择 1–12 处文件修改');
   const newline = document.text.includes('\r\n') ? '\r\n' : '\n';
   let first = 0, last = document.text.length;
   if (selection) {
@@ -75,7 +187,7 @@ export async function prepareWorkspaceEdit(workspace, { documentId, sourceHash, 
   if (normalized.some((row, index) => index && row.start < normalized[index - 1].end)) throw new AppError('EVIDENCE', '修改范围重叠，请重新选段');
   const changed = normalized.filter(row => row.before !== row.after);
   if (!changed.length) throw new AppError('VALIDATION', '替换文字与原文相同');
-  return { type: 'edit', ...pinned(document), ...(selection ? { selection } : {}), edits: changed };
+  return changed;
 }
 
 function appliedSpans(original, edits) {
@@ -89,6 +201,113 @@ function appliedSpans(original, edits) {
     position = row.start + row.before.length;
   }
   return { text: text + original.slice(position), marks };
+}
+
+async function writableMaterialPath(workspace, input, kind) {
+  const relative = materialPath(workspace, input);
+  const parts = relative.split('/');
+  const root = inventoryKey(parts[0]);
+  const manuscript = workspace.project.sources.some(source => ['chapter', 'draft'].includes(source.kind) &&
+    (inventoryKey(relative) === inventoryKey(source.path) || inventoryKey(relative).startsWith(`${inventoryKey(source.path)}/`)));
+  if (!relative || root === inventoryKey(workspace.store.management) || root === '00-项目导航' ||
+      manuscript || /^(?:05-剧本|创作资料库)\/(?:正文|草稿章节|章纲)(?:\/|$)/iu.test(relative) ||
+      parts.some(part => /^(?:agents\.md|con(?:in\$|out\$)?|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part))) {
+    throw new AppError('READ_ONLY', '此路径需走作品原有的正文、章纲或配置入口。请选择一般作品资料目录。');
+  }
+  if (kind !== 'mkdir' && !readableMaterial.test(relative)) {
+    throw new AppError('VALIDATION', '资料工具支持 Markdown、TXT、CSV 和静态 SVG。');
+  }
+  await actualMaterialPath(workspace, parts.slice(0, -1).join('/'), true).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    throw new AppError('PATH', '父目录还不存在。请先从上一级开始创建目录。');
+  });
+  return relative;
+}
+
+async function unusedMaterialPath(workspace, relative) {
+  const absolute = await workspace.store.resolve(relative);
+  const exists = await fs.lstat(absolute).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (exists || workspace.documents.some(doc => inventoryKey(doc.path) === inventoryKey(relative))) {
+    throw new AppError('CONFLICT', '该位置已有文件、目录或登记记录，未覆盖。');
+  }
+  return absolute;
+}
+
+async function editableMaterial(workspace, relative, sourceHash) {
+  const docs = workspace.documents.filter(doc => inventoryKey(doc.path) === inventoryKey(relative));
+  const editable = ['setting', 'reference', 'plan', 'location', 'organization', 'family', 'item'];
+  if (docs.some(doc => doc.historical || doc.generated || doc.error ||
+      !(doc.kind === 'attachment' && /\.svg$/iu.test(relative) || editable.includes(doc.kind) && !doc.readOnly) ||
+      workspace.project.approvals.some(row => row.documentId === doc.id && row.status === 'active'))) {
+    throw new AppError('READ_ONLY', '这是已登记或已确认的资料，请使用此文件原有的编辑入口。');
+  }
+  const { absolute, stat } = await actualMaterialPath(workspace, relative, false);
+  if (stat.size > 2 * 1024 * 1024) throw new AppError('VALIDATION', '原件超过 2 MiB 编辑上限。');
+  const bytes = await fs.readFile(absolute);
+  if (hash(bytes) !== sourceHash) throw new AppError('CONFLICT', '原件已变化，请重新读取。');
+  const registered = docs.find(doc => doc.kind !== 'attachment');
+  if (registered) {
+    const current = await currentDocument(workspace, registered.id, sourceHash, doc => !doc.readOnly);
+    return { ...decode(bytes), documentId: current.id };
+  }
+  return decode(bytes);
+}
+
+export async function prepareWorkspacePathAction(workspace, { type, path: input, text, sourceHash, edits }) {
+  const relative = await writableMaterialPath(workspace, input, type);
+  if (type === 'edit_material') {
+    const current = await editableMaterial(workspace, relative, sourceHash);
+    return { type, path: relative, sourceHash, edits: normalizeEdits(current, edits) };
+  }
+  await unusedMaterialPath(workspace, relative);
+  if (type === 'mkdir') return { type, path: relative };
+  if (typeof text !== 'string' || !text.trim() || text.length > 90000 || text.includes('\0')) {
+    throw new AppError('VALIDATION', '请输入完整资料内容，最多 90000 字符。');
+  }
+  return { type, path: relative, text };
+}
+
+export async function applyWorkspacePathAction(workspace, action, { onApplied, signal }) {
+  const relative = await writableMaterialPath(workspace, action.path, action.type);
+  if (action.type === 'mkdir') {
+    const target = await unusedMaterialPath(workspace, relative);
+    signal.throwIfAborted();
+    await fs.mkdir(target);
+    const receipt = { path: relative, kind: 'directory' };
+    await workspace.store.batch('新建作品目录', onApplied(receipt));
+    return receipt;
+  }
+  const edit = action.type === 'edit_material';
+  const original = edit ? await editableMaterial(workspace, relative, action.sourceHash) : null;
+  if (!edit) await unusedMaterialPath(workspace, relative);
+  const bytes = original ? encode(appliedSpans(original.text, action.edits).text, original) : encode(action.text);
+  const map = /\.svg$/iu.test(relative);
+  if (map) {
+    try { await workspace.renderMaterialSvg(bytes, true); }
+    catch (error) { throw new AppError('SVG', `地图未保存，SVG 校验未通过。${error.message}`); }
+  }
+  signal.throwIfAborted();
+  if (edit) await editableMaterial(workspace, relative, action.sourceHash);
+  else await unusedMaterialPath(workspace, relative);
+  const receipt = { path: relative, kind: map ? 'attachment' : 'material', sourceHash: hash(bytes) };
+  const existingMap = map && workspace.documents.some(doc => inventoryKey(doc.path) === inventoryKey(relative) && doc.kind === 'attachment');
+  const changes = [{ path: relative, expectedHash: action.sourceHash ?? null, bytes }, ...onApplied(receipt)];
+  if (original?.documentId) {
+    await workspace.saveDocument({ documentId: original.documentId, expectedHash: action.sourceHash, text: decode(bytes).text }, {
+      label: '修改资料原件', additionalChanges: changes.slice(1),
+    });
+  } else if (map && !existingMap) {
+    const next = structuredClone(workspace.project);
+    next.sources.push({ kind: 'attachment', path: relative, depth: 0, readOnly: true });
+    await workspace.commit('保存地图附件', changes, next);
+  } else {
+    await workspace.store.batch(edit ? '修改资料原件' : '新建作品资料', changes);
+    await workspace.refresh(false, [relative]);
+  }
+  return receipt;
 }
 
 export async function saveWorkspaceEdit(workspace, proposal, { receipt, onApplied = () => [] } = {}) {

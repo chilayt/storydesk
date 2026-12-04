@@ -2,15 +2,15 @@
 
 ## 1. 安装并启动
 
-打开 [2.1.0-beta.1 发布页](https://github.com/chilayt/storydesk/releases/tag/v2.1.0-beta.1)，在 **Assets** 里下载 `StoryDesk-2.1.0-beta.1-win-x64.exe`。首次安装选这个 `.exe`，页面上的 **Source code** 压缩包用于从源码构建。当前预览包未签名，Windows 可能显示发布者未知。
+打开 [2.2.0-beta.1 发布页](https://github.com/chilayt/storydesk/releases/tag/v2.2.0-beta.1)，在 **Assets** 里下载 `StoryDesk-2.2.0-beta.1-win-x64.exe`。首次安装选这个 `.exe`，页面上的 **Source code** 压缩包用于从源码构建。当前预览包未签名，Windows 可能显示发布者未知。
 
 如需校验，下载同页的 `SHA256SUMS.txt`。在下载目录打开 PowerShell，比较以下命令输出与校验文件中的 SHA-256。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\StoryDesk-2.1.0-beta.1-win-x64.exe
+Get-FileHash -Algorithm SHA256 .\StoryDesk-2.2.0-beta.1-win-x64.exe
 ```
 
-运行安装包，在开始菜单启动「章间」。已安装公开版 `2.0.14-beta.3` 时，可以退出旧版后直接升级。首屏可以接入已有作品、创建空作品，或用「试玩示例」生成虚构的《北岸电台》。
+运行安装包，在开始菜单启动「章间」。已安装公开版 `2.1.0-beta.1` 时，可以退出旧版后直接升级。首屏可以接入已有作品、创建空作品，或用「试玩示例」生成虚构的《北岸电台》。
 
 ## 2. 接入自己的小说
 
@@ -35,6 +35,10 @@ Get-FileHash -Algorithm SHA256 .\StoryDesk-2.1.0-beta.1-win-x64.exe
 接入会在作品目录创建 `_创作管理`，原稿在编辑保存前保持原样。新识别的章节仍需按作者流程确认，编辑保存会写回源文件。备份时保留完整作品目录。
 
 空作品会显示「从一个点子开始」。先在创作空间说下已有的人物、场景或故事想法，助手会提出下一步可讨论的问题。可以按「核对构思」标为待探索、暂定或已确认，也可以核对候选文件再保存到作品。
+
+### 在对话里整理资料和制作地图
+
+可以说「在当前作品新建一个地图文件夹，按《港口.md》的地点关系画一张 SVG，保存后打开」。章间会显示目标路径。可展开查看新文件内容或待替换的原句，再选择批准一次、批准本轮或拒绝。可以新建 Markdown、TXT、CSV 和静态 SVG，也可以修改支持的资料原件。保存的地图可从对话中的文件卡打开。
 
 ### 使用自己的文风与用词规则
 

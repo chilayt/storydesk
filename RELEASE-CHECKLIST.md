@@ -1,5 +1,12 @@
 # 发布验收
 
+## 2.2.0-beta.1
+
+- [x] 194 项核心测试通过。使用随安装包提供的 Python 复跑正文门禁。
+- [x] 打包版通过资料目录清点、新建目录、读写原件和 SVG 地图预览。未授权写入、同名覆盖、作品边界之外的路径及无效地图被拒绝。
+- [x] 使用已发布的 `2.1.0-beta.1` 安装包做 Windows 原位升级和卸载重装。验证项目和文档 ID、草稿、原对话、模型连接及 MemLayer 记忆。旧对话能继续，新对话能召回旧记忆。
+- [x] 公开源码及打包内容通过隐私审计，安装包有 SHA-256 校验文件。安装包未签名。
+
 ## 2.1.0-beta.1（章间）
 
 - [x] 194 项核心测试通过。长对话分支保留开头并可查询旧消息，交稿前核对按作品启用。
@@ -27,7 +34,7 @@
 
 ## 复验命令
 
-使用 `npm test` 跑核心测试。`npm run test:connections`、`npm run test:memory` 和 `npm run test:reader` 使用 `NOVEL_PACKAGED_EXE` 指定打包版可执行文件。在没有安装开源版的 Windows 测试环境运行 `node scripts/public-upgrade-smoke.mjs <2.0.14-beta.3安装包> <2.1.0-beta.1安装包>`。使用 `node scripts/audit-public.mjs <产物目录>` 检查文件并生成 SHA-256。
+使用 `npm test` 跑核心测试。`npm run test:connections`、`npm run test:memory`、`npm run test:reader` 和 `node scripts/material-files-desktop-smoke.mjs` 使用 `NOVEL_PACKAGED_EXE` 指定打包版可执行文件。在没有安装开源版的 Windows 测试环境运行 `node scripts/public-upgrade-smoke.mjs <2.1.0-beta.1安装包> <2.2.0-beta.1安装包>`。使用 `node scripts/audit-public.mjs <产物目录>` 检查文件并生成 SHA-256。
 
 ## 后续迭代
 

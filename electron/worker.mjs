@@ -10,6 +10,7 @@ import { connectionBase } from '../core/model-connections.mjs';
 
 let workspace = null; const keyRequests = new Map(); let seq = 0;
 const networkRequests = new Map();
+const svgRequests = new Map();
 const networkFetch = (url, options) => new Promise((resolve, reject) => {
   const id = ++seq;
   const abort = () => {
@@ -64,6 +65,7 @@ const allowed = new Set([...mutating, 'readDocument', 'getCharacter', 'managedDi
 allowed.add('readSourceHistory');
 for (const method of ['reviewHistory','reviewRecord','reviewSource','approvedSource']) allowed.add(method);
 for (const method of ['getCowriting', 'sendCowriting', 'cancelCowriting', 'previewWritingRevision', 'getWorkspaceEditMarks', 'getWorkspaceDraftEdit']) allowed.add(method);
+allowed.add('respondCowritingMaterialApproval');
 for (const method of ['listCreativeTasks', 'getCreativeTask', 'getWritingContext', 'saveMemoryFeedback']) allowed.add(method);
 for (const method of ['memlayerStatus', 'memlayerMemory']) allowed.add(method);
 for (const method of ['memlayerPropose', 'memlayerReview', 'memlayerRetract']) { allowed.add(method); mutating.add(method); }
@@ -85,6 +87,14 @@ for (const method of ['getBookSemanticReview', 'listBookSemanticHistory', 'stopB
 mutating.add('startBookSemanticReview');
 const getKey = (workId, base) => new Promise((resolve, reject) => { const id = ++seq; keyRequests.set(id, { resolve, reject }); parentPort.postMessage({ type: 'key', id, workId, base }); });
 parentPort.on('message', async message => {
+  if (message.type === 'renderMaterialSvgResult') {
+    const pending = svgRequests.get(message.id);
+    if (!pending) return;
+    svgRequests.delete(message.id);
+    if (message.error) pending.reject(new Error(message.error));
+    else pending.resolve();
+    return;
+  }
   if (message.type === 'networkHead') {
     const entry = networkRequests.get(message.id);
     if (!entry) return;
@@ -126,6 +136,11 @@ parentPort.on('message', async message => {
         getKey: profile => getKey(selected.project.id, profile.baseUrl),
         fetcher: networkFetch, notify: event => parentPort.postMessage({ type: 'event', event }),
       }); workspace = selected;
+      selected.renderMaterialSvg = bytes => new Promise((resolve, reject) => {
+        const id = ++seq;
+        svgRequests.set(id, { resolve, reject });
+        parentPort.postMessage({ type: 'renderMaterialSvg', id, bytes, workId: selected.project.id });
+      });
       result = await workspace.init(); workspace.startWatching();
     } else if (method === 'close') { await workspace?.close(); workspace = null; result = true; }
     else {
@@ -212,6 +227,8 @@ parentPort.on('message', async message => {
         result = true;
       } else if (method === 'selectWritingModel') {
         result = await workspace.exclusive(() => workspace.selectWritingModel(args));
+      } else if (method === 'sendCowriting') {
+        result = await workspace.sendCowriting({ ...args, desktop: true });
       } else if (allowed.has(method)) {
         const current = workspace;
         const fn = () => method === 'readDocument' ? current.readDocument(args.documentId) : method === 'getCharacter' ? current.getCharacter(args.id, args.cutoff ?? null) : method === 'clearDraft' ? current.clearDraft(args.documentId) : current[method](args);

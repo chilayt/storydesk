@@ -20,9 +20,10 @@ import { stagePlanProposal } from './stage-plans.mjs';
 import { bookDesignInstruction, bookDesignParameters, prepareBookDesign, saveBookDesignFile, validDesignText } from './book-design.mjs';
 import { bookDecisionParameters, bookDecisionView, prepareBookDecisions, updateBookDecision } from './book-decisions.mjs';
 import { deliveryReviewNote, requestsProse, reviewDraftBeforeDelivery } from './pre-delivery-review.mjs';
+import { materialApproval, respondToMaterialApproval, workspaceMaterialTools } from './cowriting-materials.mjs';
 import {
   findWorkspaceFiles, prepareWorkspaceArchive, prepareWorkspaceEdit, saveWorkspaceEdit, readWorkspaceEditReceipt, restoreWorkspaceEdit,
-  workspaceActionMethods, workspaceFile, workspaceFileInfo,
+  workspaceActionMethods, workspaceFile, workspaceFileInfo, applyWorkspacePathAction,
 } from './workspace-actions.mjs';
 import {
   chapterPeople, findWritingFacts, findWritingOutline, findWritingSetting, findWritingStagePlans, mentionsStagePlan,
@@ -445,6 +446,7 @@ export const cowritingMethods = {
       manifest: session.record.manifest ? { ...session.record.manifest,
         memoryFeedback: messages.find(row => row.id === session.record.manifest.replyId && !row.hiddenAt)?.memoryFeedback || [], stale: await manifestIsStale(this, session.record.manifest) } : null,
       memory: session.record.memory,
+      materialApproval: materialApproval(this, session.key),
       error: legacyFailure ? '上轮停在资料查询。原问题可在输入框继续回答。' : session.record.error?.replace(/^第 \d+ 步 · /u, ''),
       failure: session.record.failure || null,
       running: this.controllers.has(session.key), interrupted: session.record.status === 'running' && !this.controllers.has(session.key),
@@ -494,9 +496,13 @@ export const cowritingMethods = {
     return true;
   },
 
+  respondCowritingMaterialApproval({ documentId, sceneId = null, taskId = null, approvalId, decision }) {
+    return respondToMaterialApproval(this, targetKey(documentId, sceneId, taskId), approvalId, decision);
+  },
+
   async sendCowriting({ documentId, sceneId = null, taskId = null, sourceHash, message, mode = 'discuss', annotationIds,
     expectedContextSignature, variantLabel = '', reference = null, retryMessageId = null, workspaceDocumentId, draftWrite, images = [], workspaceReviewId,
-    clientMessageId, continuationMessageId }) {
+    clientMessageId, continuationMessageId, desktop = false }) {
     const key = targetKey(documentId, sceneId, taskId);
     if (this.closing || this.controllers.size) throw new AppError('BUSY', '已有 AI 任务运行，请完成或取消后重试');
     if (typeof message !== 'string' || !message.trim() || message.length > writingLimits.promptCharacters || /\0/.test(message) ||
@@ -642,6 +648,7 @@ export const cowritingMethods = {
       apiKey = await this.getKey(profile);
       let edit = null, submitted = false, candidateCheck = null, repair = null, draftAction = null;
       let workspaceAction = null, openedWorkspaceFile = null, deliverable = null, reviewAction = null, stagePlan = null, bookDesign = null, bookDecisionProposals = null;
+      let lastMaterialReceipt = null;
       if (bookPlanning) {
         const decisions = bookDecisionView(this);
         context.input.bookDecisions = [...decisions.filter(row => row.review.length), ...decisions.filter(row => !row.review.length).reverse()].slice(0, 24);
@@ -653,13 +660,17 @@ export const cowritingMethods = {
       const deliveryChecks = workRules.preDeliveryChecks || (usesTangWording(workRules) ? historicalDeliveryChecks : sharedDeliveryChecks);
       const holdDraftPreview = !bookPlanning && deliveryEnabled && (mode === 'draft' || mode === 'discuss' && requestsProse(words));
       const deliveryReceipts = [];
-      const checkBeforeSend = () => this.exclusive(async () => {
+      let currentContinuity = continuityStamp;
+      const verifyCurrentSources = async () => {
         signal.throwIfAborted();
         const bytes = await this.store.read(source.path);
         if (hash(bytes || Buffer.alloc(0)) !== source.hash || (!bytes && !source.planning)) {
           throw new AppError('CONFLICT', '本轮的正文或大纲已改变，请从当前版本重试');
         }
-        await requireContextHeads(this, context.heads, wordingHash, continuityStamp, chapterScope);
+        await requireContextHeads(this, context.heads, wordingHash, currentContinuity, chapterScope);
+      };
+      const checkBeforeSend = () => this.exclusive(async () => {
+        await verifyCurrentSources();
         if (memoryRun) await this.noteMemoryRequest({ runId: memoryRun.id, start: range.start, end: range.end });
       });
       const reviewBeforeDelivery = async text => {
@@ -897,7 +908,41 @@ export const cowritingMethods = {
         '作者要求打开文件时，按已知 ID 调用 open_workspace_file 并把 show 设为 true；不知道 ID 就先用 find_workspace_files。多个同名或同章结果不明确时请作者选。只需阅读时把 show 设为 false。',
         '作者明确要求改草稿时，阅读当前稿件并调用 prepare_workspace_edit，提交实际改动的原句与替换句。draftWriteGrant 仅授权这一份草稿直接保存，无授权时自动生成可核对的修改。只读与正式正文可讨论具体改法。',
         '作者明确要求删除或归档草稿、导入文本时，先定位具体文件，调用 prepare_workspace_archive。作者核对后文件才能移入可恢复的本地归档。',
-      ].join('\n') : '';
+        desktop && '用 list_workspace_directory 和 read_workspace_material 核对实际目录与原文。作者明确要求建目录、保存资料、修改原件或制图时，用对应资料工具等待授权和实际执行回执。只要求讨论或先看方案时不提交写入。地图以可打开的 SVG 附件交付。',
+      ].filter(Boolean).join('\n') : '';
+      if (desktop && mode === 'discuss') tools.push(...workspaceMaterialTools(this, {
+        key, target: { documentId, sceneId, taskId }, words, signal,
+        onList: (folder, total) => lookups.push({ title: '清点作品目录 · ' + (folder || '根目录'), result: [{ folder, total }] }),
+        onRead: result => {
+          context.heads[result.path] = { path: result.path, hash: result.sourceHash };
+          lookups.push({ title: '读取资料原件 · ' + result.path, result: [{ path: result.path, hash: result.sourceHash, labels: result.labels }] });
+        },
+        apply: action => this.exclusive(async () => {
+          await verifyCurrentSources();
+          if (action.type === 'edit_material' && action.path.toLowerCase() === source.path.toLowerCase()) {
+            throw new AppError('READ_ONLY', '请通过当前稿件的编辑入口修改本轮对话所用源文件。');
+          }
+          const row = { id: uid('material'), role: 'assistant', mode, sourceHash, at: stamp() };
+          let change;
+          const material = await applyWorkspacePathAction(this, action, { signal, onApplied: receipt => {
+            row.materialReceipt = receipt;
+            const label = receipt.kind === 'directory' ? '目录' : receipt.kind === 'attachment' ? '地图' : '资料';
+            row.text = (action.type === 'edit_material' ? '已修改' : '已新建') + label + ' · ' + receipt.path;
+            change = { ...conversationChange(session), text: JSON.stringify({ ...session.record, messages: [...session.record.messages, row] }, null, 2) };
+            return [change];
+          } });
+          session.record.messages.push(row);
+          session.head = hash(Buffer.from(change.text));
+          lastMaterialReceipt = material;
+          if (material.sourceHash) context.heads[material.path] = { path: material.path, hash: material.sourceHash };
+          if (material.kind === 'attachment') {
+            const doc = this.documents.find(item => item.path === material.path && item.kind === 'attachment');
+            if (doc) openedWorkspaceFile = { documentId: doc.id, kind: doc.kind };
+          }
+          currentContinuity = storyContinuityStamp(this, chapterScope);
+          return material;
+        }),
+      }));
       if (mode === 'discuss') tools.push(
         {
           name: 'prepare_stage_plan', label: '整理阶段剧情线',
@@ -1166,10 +1211,10 @@ export const cowritingMethods = {
         }
       }
       let answer = visibleWritingText(last);
-      if (!edit && !stagePlan && !reviewAction && !deliverable && !workspaceAction && !submitted && last?.stopReason === 'toolUse') {
+      if (!edit && !stagePlan && !reviewAction && !deliverable && !workspaceAction && !lastMaterialReceipt && !submitted && last?.stopReason === 'toolUse') {
         throw new AppError('AI_TOOL_UNFINISHED', '模型停在资料查询，尚未完成回答。原问题已保留。');
       }
-      if (!edit && !stagePlan && !reviewAction && !deliverable && !answer && !submitted && !draftAction && !workspaceAction && !openedWorkspaceFile && !bookDesign && !bookDecisionProposals) {
+      if (!edit && !stagePlan && !reviewAction && !deliverable && !answer && !submitted && !draftAction && !workspaceAction && !openedWorkspaceFile && !lastMaterialReceipt && !bookDesign && !bookDecisionProposals) {
         throw new AppError('AI_EMPTY', '模型未返回回复正文。原问题已保留。');
       }
       if (deliveryEnabled && deliverable?.kind === 'draft') {
@@ -1217,7 +1262,7 @@ export const cowritingMethods = {
       const deliveryNote = deliveryReviewNote(deliveryReceipts);
       const reply = { id: replyId, role: 'assistant',
         text: stagePlan ? '已整理成阶段计划。核对章节范围和节点后，可以保存到剧情线。' : actionReply || repairReply || answer || (reviewAction ? '稿件处理清单已准备好，可以在右侧核对。' : deliverable ? '文稿已保存，可以在右侧打开查看。' : draftAction ? '章节操作已准备好，请核对。' :
-          openedWorkspaceFile ? '已定位到文件。' : edit ? '候选稿已准备好，请核对。' : (bookDesign || bookDecisionProposals) ? '设计已整理，可以核对后保存。' : '本轮批注未产生文字变化。'),
+          openedWorkspaceFile ? '已定位到文件。' : lastMaterialReceipt ? '资料操作已完成，见本轮文件回执。' : edit ? '候选稿已准备好，请核对。' : (bookDesign || bookDecisionProposals) ? '设计已整理，可以核对后保存。' : '本轮批注未产生文字变化。'),
         at: stamp(), elapsedMs: Date.now() - turnStarted, activity: activityLog, sourceHash, mode, memorySignature,
         ...(external.status !== 'disabled' ? { memoryEvidence: external.items.map(item => item.id) } : {}), ...(draftAction ? { draftAction } : {}),
         ...(stagePlan ? { stagePlan } : {}), ...(receipt ? { workspaceAction: receipt } : {}), ...(reviewAction ? { reviewAction } : {}), ...(openedWorkspaceFile ? { openedWorkspaceFile } : {}),
@@ -1255,7 +1300,7 @@ export const cowritingMethods = {
           try {
             const fresh = await this.store.read(source.path);
             if (hash(fresh || Buffer.alloc(0)) !== source.hash) throw new AppError('CONFLICT', '讨论期间原稿或大纲已修改，请用当前版本重试');
-            await requireContextHeads(this, context.heads, wordingHash, continuityStamp, chapterScope);
+            await requireContextHeads(this, context.heads, wordingHash, currentContinuity, chapterScope);
           } catch (error) {
             const plainReply = mode === 'discuss' && answer && !stagePlan && !reviewAction && !deliverable && !workspaceAction && !draftAction && !bookDesign && !bookDecisionProposals;
             if (error.code !== 'CONFLICT' || !plainReply) throw error;

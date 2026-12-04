@@ -12,7 +12,8 @@ import { UUID } from 'builder-util-runtime';
 const [previous, current] = process.argv.slice(2);
 if (!previous || !current) throw new Error('Pass the previous and current Windows installer paths.');
 const run = promisify(execFile);
-const appId = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8')).build.appId;
+const candidate = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
+const appId = candidate.build.appId;
 const installedKey = UUID.v5(appId, UUID.parse('50e065bc-3134-11e6-9bab-38c9862bdaf3'));
 for (const hive of ['HKCU', 'HKLM']) {
   for (const flag of ['/reg:64', '/reg:32']) {
@@ -25,7 +26,6 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'storydesk-upgrade-'));
 const profile = path.join(root, 'profile');
 const work = path.join(root, '远灯录');
 const installation = path.join(root, 'installation');
-const legacyApp = path.join(installation, '创作协作台开源版.exe');
 const currentApp = path.join(installation, '章间.exe');
 const compare = async file => fs.readFile(path.join(work, file), 'utf8');
 const runInstaller = installer => run(path.resolve(installer), ['/S', '/D=' + installation], {windowsHide:true, timeout:120000});
@@ -83,11 +83,11 @@ async function removeInstallation() {
   if (!uninstaller) return;
   await run(path.join(resolved, uninstaller), ['/S'], {windowsHide:true, timeout:120000});
   for (let i = 0; i < 100; i++) {
-    const present = await Promise.all([legacyApp, currentApp].map(file => fs.stat(file).then(() => true, error => {
+    const present = await fs.stat(currentApp).then(() => true, error => {
       if (error.code === 'ENOENT') return false;
       throw error;
-    })));
-    if (present.every(value => !value)) return;
+    });
+    if (!present) return;
     await delay(100);
   }
   throw new Error('The uninstaller did not remove the installed binary.');
@@ -95,7 +95,7 @@ async function removeInstallation() {
 const checks = [];
 try {
   await runInstaller(previous);
-  const old = await open(legacyApp, '2.0.14-beta.3', '0.2.4');
+  const old = await open(currentApp, '2.1.0-beta.1', '0.3.1');
   assert.equal(old.documents.find(doc => doc.path === chapterPath)?.chapter, 1);
   assert.equal(old.documents.find(doc => doc.path === chapterPath)?.readOnly, true);
   assert.ok(old.characters.some(character => character.name === '沈禾'));
@@ -112,7 +112,8 @@ try {
   const view = await call('getCowriting', turn, old.id);
   const sourceId = view.messages.find(message => message.role === 'author')?.id;
   assert.ok(sourceId);
-  assert.ok(view.messages.some(message => message.text === answer));
+  const replyId = view.messages.find(message => message.role === 'assistant' && message.text === answer)?.id;
+  assert.ok(replyId);
   const claim = await call('memlayerPropose', {...turn,scope:'work',sourceId,text:preference},old.id);
   await call('memlayerReview', {scope:'work',decision:'approve',id:claim.id,hash:claim.hash},old.id);
   assert.equal((await call('memlayerStatus', {}, old.id)).available,1);
@@ -120,17 +121,23 @@ try {
 
   await runInstaller(current);
   const verifyPreserved = async () => {
-    const state = await open(currentApp, '2.1.0-beta.1', '0.3.1');
+    const state = await open(currentApp, candidate.version, '0.3.1');
     assert.equal(state.id, old.id);
     assert.equal(state.documents.find(doc => doc.path === chapterPath)?.id, old.documents.find(doc => doc.path === chapterPath)?.id);
     assert.equal(state.documents.find(doc => doc.id === draft.id)?.hash, saved.document.hash);
     assert.equal(await compare(chapterPath), files[chapterPath]);
     assert.equal(await compare(saved.document.path), previousText);
-    assert.equal((await call('getCowriting',turn,old.id)).messages[0]?.id,sourceId);
+    const before = await call('getCowriting', turn, old.id);
+    assert.equal(before.messages[0]?.id, sourceId);
+    assert.equal(before.messages.find(message => message.id === replyId)?.text, answer);
     assert.equal((await call('memlayerStatus', {},old.id)).available, 1);
     const memory = await call('memlayerMemory', {search:sourceId},old.id);
     assert.equal(memory.facts[0]?.text,preference);
     assert.equal(state.settings.ai.baseUrl,ai.baseUrl);
+    await call('sendCowriting', { ...turn, sourceHash: saved.document.hash, message: '在这条旧对话里继续讨论风灯。', mode: 'discuss' }, old.id);
+    const continued = (await call('getCowriting', turn, old.id)).messages;
+    assert.equal(continued.find(message => message.id === replyId)?.text, answer);
+    assert.equal(continued.at(-1)?.text, answer);
     const followup = await call('createCreativeTask', {kind:'chapter',documentId:draft.id,title:'Recall after update'},old.id);
     const count = prompts.length;
     await call('sendCowriting', {...turn,taskId:followup.id,sourceHash:saved.document.hash,

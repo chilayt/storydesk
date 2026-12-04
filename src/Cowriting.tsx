@@ -13,7 +13,7 @@ import { VoiceInput, type VoicePhase } from './VoiceInput';
 import writingLimits from '../core/writing-input-limits.json';
 import { StagePlanCard, StageProgress } from './StagePlans';
 import { ChapterMaterials } from './ChapterMaterials';
-import type { CreativeTask, DiscussionReference, DraftAction, WorkspaceAction, WritingFollowUp, WritingManifest, WritingMode, WritingScope, WritingView } from './writing-domain';
+import type { CreativeTask, DiscussionReference, DraftAction, MaterialApproval, MaterialDecision, WorkspaceAction, WritingFollowUp, WritingManifest, WritingMode, WritingScope, WritingView } from './writing-domain';
 import { ResearchCitation, researchQuoteHeading, type WebSource } from './research-domain';
 import { DiscussionComposer } from './DiscussionReference';
 import { WritingModels } from './WritingModels';
@@ -22,6 +22,7 @@ import { ConversationSources } from './ConversationSources';
 import { ImportTextButton, RevealSourceButton } from './LocalFileActions';
 import { DraftCleanup, DraftImport, isImportedLibraryText, newestImportFirst } from './DraftImport';
 import { WorkspaceActionReview } from './WorkspaceActionReview';
+import { MaterialApprovalCard } from './MaterialApprovalCard';
 import { BookDesignCard, BookDesignProgress, BookDecisionProposals } from './BookDesign';
 import './cowriting.css';
 
@@ -153,6 +154,7 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
   const [pendingMessage, setPendingMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [stage, setStage] = useState('');
+  const [materialApprovalUpdate, setMaterialApprovalUpdate] = useState<{ key: string; value: MaterialApproval | null }>();
   const [turnStarted, setTurnStarted] = useState<number>();
   const [elapsed, setElapsed] = useState(0);
   const [stopping, setStopping] = useState(false);
@@ -516,6 +518,10 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
   useEffect(() => window.storyDesk.subscribe(event => {
     if (event.type !== 'cowriting-progress' || event.workId !== workId || event.documentId !== targetId || event.sceneId !== sceneId ||
       event.taskId !== (taskRef.current?.id || null)) return;
+    if ('materialApproval' in event) {
+      setMaterialApprovalUpdate({ key: [workId, targetId, sceneId, event.taskId].join('/'), value: event.materialApproval });
+      if (event.materialApproval) setFocus(current => current === 'document' ? 'chat' : current);
+    }
     if (typeof event.preview === 'string') setLiveReply(event.preview);
     if (typeof event.activity === 'string') {
       setLiveActivities(previous => previous.at(-1) === event.activity ? previous : [...previous, event.activity].slice(-64));
@@ -670,7 +676,7 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
         if (!task) await saveInput({ documentId: targetId, sceneId, taskId: null, text: '' });
         const reply: WritingView['messages'][number] | undefined = result.messages?.at(-1);
         const action = reply?.workspaceAction, opened = reply?.openedWorkspaceFile;
-        if (reply?.artifact || action?.type === 'edit' && action.applied) await ctx.refresh();
+        if (reply?.artifact || action?.type === 'edit' && action.applied || opened?.kind === 'attachment') await ctx.refresh();
         if (taskRef.current?.id === currentTask.id && JSON.stringify(navigationCapture.current) === JSON.stringify(viewAtSend)) {
           if (action?.type === 'edit' && action.applied) openDraftFile(action.documentId, action.appliedHash);
           else if (opened) ctx.navigate({ page: opened.kind === 'attachment' ? 'attachment' : 'reader', documentId: opened.documentId });
@@ -841,6 +847,13 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
     const width = Math.max(34, Math.min(70, value)); setChatWidth(width); localStorage.setItem('writing-chat-width', String(width));
   }
   const currentView = viewKey === inputKey ? view : null;
+  const approvalKey = [workId, targetId, sceneId, task?.id].join('/');
+  const pendingMaterial = materialApprovalUpdate?.key === approvalKey ? materialApprovalUpdate.value : currentView?.materialApproval;
+  async function respondMaterial(decision: MaterialDecision) {
+    if (!pendingMaterial) return;
+    await call('respondCowritingMaterialApproval', { documentId: targetId, sceneId, taskId: task?.id || null,
+      approvalId: pendingMaterial.id, decision });
+  }
   const targetTitle = planning ? (scope === 'stage' ? '阶段规划' : scope === 'work' ? '全书大纲' : scope === 'volume' ? '第' + number + '卷大纲' : '第' + number + '章章纲') : document?.title;
   const selectedScope = writingScopes.find(item => item.id === scope);
   const title = task?.documentId === targetId ? task.title : targetTitle || '开始一项创作任务';
@@ -987,6 +1000,8 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
             const original = row.role === 'assistant' && row.mode === 'discuss'
               ? storedRows.slice(0, storedRows.indexOf(row)).filter(item => item.role === 'author').at(-1) : undefined;
             const draftEdit = row.workspaceAction?.type === 'edit' ? row.workspaceAction : null;
+            const createdMap = row.materialReceipt?.kind === 'attachment' && ctx.work.documents.find(doc =>
+              doc.kind === 'attachment' && doc.path === row.materialReceipt?.path && !doc.historical);
             const latestEdit = draftEdit?.appliedHash && ctx.work.documents.some(file =>
               file.id === draftEdit.documentId && file.hash === draftEdit.appliedHash);
             return <article key={row.id} className={`cowriting-message ${row.role}`}>
@@ -998,6 +1013,8 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
               onToggle={expanded => setOpenedActivities(previous => ({ ...previous, [row.id]: expanded }))}/>}
             {row.draftAction && <button type="button" disabled={running}
               onClick={() => void openDraftAction(row.draftAction!)}>{row.draftAction.publish ? '核对发布' : '核对草稿整理'}</button>}
+            {createdMap && <ReplyFileCard name={createdMap.title} path={createdMap.path} caption="地图附件"
+              onOpen={() => ctx.navigate({ page: 'attachment', documentId: createdMap.id })}/>}
             {row.workspaceAction?.type === 'archive' && !handledActions.includes(row.id) && <button type="button" disabled={running}
               onClick={() => { if (row.workspaceAction?.type === 'archive') setWorkspaceReview({ id: row.id, action: row.workspaceAction }); }}>核对归档文件</button>}
             {row.role === 'author' ? <div className="author-message-bubble">
@@ -1130,7 +1147,7 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
                 expanded={liveDetailsOpen} onToggle={expanded => { keepTurnDetails.current = expanded; setLiveDetailsOpen(expanded); }}/></>}
             {liveReply && <p>{liveReply}</p>}
           </article>}</div>
-        <div className="cowriting-composer" aria-busy={running}>
+        <div className="cowriting-composer" aria-busy={running && !pendingMaterial}>
           {error && <div className="notice danger" role="alert">{error}</div>}
           {!error && !running && currentView?.error && <div className="notice" role="status">{currentView.error}</div>}
           {!running && currentView?.failure && currentView.failure.code !== 'CANCELLED' && <details className="cowriting-failure">
@@ -1172,6 +1189,7 @@ export default function Cowriting({ ctx, initialDocumentId, initialChapterNumber
               </li>)}
             </ol>
           </section>}
+          {pendingMaterial && <MaterialApprovalCard key={pendingMaterial.id} approval={pendingMaterial} respond={respondMaterial}/>}
           <div className="studio-composer-input">
           {!sending && visibleFile && <div className="studio-ambient-file" title={visibleFile.path}>
             <Icon name="book" size={14}/><span>右侧 · {visibleFile.title}</span></div>}

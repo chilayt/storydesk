@@ -3,6 +3,7 @@ const { Worker } = require('node:worker_threads');
 const { localModels, localStatus, localStart, localStop } = require('./local-models.cjs');
 const { resolveSpeechRuntime, findSpeechRuntime, transcribeSpeech } = require('./local-speech.cjs');
 const { ensureMemlayer, closeMemlayer, bundledRuntime } = require('./memlayer-runtime.cjs');
+const { renderSvgPreview } = require('./svg-preview.cjs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -167,6 +168,16 @@ app.whenReady().then(async () => {
   const { RESEARCH_MCP_URL, publicSourceUrl } = await import('../core/research-search.mjs');
   worker = new Worker(path.join(__dirname, 'worker.mjs'));
   worker.on('message', async message => {
+    if (message.type === 'renderMaterialSvg') {
+      const reply = { type: 'renderMaterialSvgResult', id: message.id };
+      try {
+        if (!activeWork || message.workId !== activeWork) throw new Error('作品已切换。');
+        await renderSvgPreview(message.bytes, true);
+        if (message.workId !== activeWork) throw new Error('作品已切换。');
+      } catch (error) { reply.error = error.message; }
+      worker.postMessage(reply);
+      return;
+    }
     if (message.type === 'networkCancel') { networkControllers.get(message.id)?.abort(); }
     else if (message.type === 'network') {
       const controller = new AbortController(); networkControllers.set(message.id, controller);

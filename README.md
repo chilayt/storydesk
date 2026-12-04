@@ -4,7 +4,7 @@
 
 ## 下载与上手
 
-**[下载 Windows x64 安装包](https://github.com/chilayt/storydesk/releases/download/v2.1.0-beta.1/StoryDesk-2.1.0-beta.1-win-x64.exe)** · [发布说明和 SHA-256](https://github.com/chilayt/storydesk/releases/tag/v2.1.0-beta.1) · [首次使用说明](GETTING_STARTED.md)
+**[下载 Windows x64 安装包](https://github.com/chilayt/storydesk/releases/download/v2.2.0-beta.1/StoryDesk-2.2.0-beta.1-win-x64.exe)** · [发布说明和 SHA-256](https://github.com/chilayt/storydesk/releases/tag/v2.2.0-beta.1) · [首次使用说明](GETTING_STARTED.md)
 
 当前是 Windows x64 公开测试版，安装包未签名。安装后从开始菜单打开「章间」。Python 运行时和 MemLayer 已随包提供。阅读和编辑可离线使用。
 

@@ -113,6 +113,11 @@
 .tabbed-studio .cowriting-composer { width: 100%; max-width: 768px; margin-inline: auto; padding: 5px 16px 10px; border: 0; }
 .studio-composer-input { border: 1px solid var(--studio-line); border-radius: 13px; background: var(--studio-composer); }
 .studio-composer-input:focus-within { border-color: var(--studio-accent); }
+.studio-material-approval { display: grid; gap: 9px; margin-block: 8px; padding: 12px; border-radius: 12px; background: var(--studio-composer); border: 1px solid var(--studio-line); }
+.studio-material-approval strong { display: flex; align-items: center; gap: 8px; }
+.studio-material-path { overflow-wrap: anywhere; font-size: .9em; }
+.studio-material-approval pre { max-height: 170px; overflow: auto; margin-block: 4px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.studio-material-approval .actions { flex-wrap: wrap; }
 .studio-composer-input .cowriting-compose-footer { margin: 0; padding: 4px 7px 7px; }
 .studio-composer-controls { gap: 5px; margin-inline-start: auto; }
 .studio-composer-controls .writing-voice { margin: 0; gap: 4px; flex-wrap: nowrap; }

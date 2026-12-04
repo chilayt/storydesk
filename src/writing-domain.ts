@@ -60,7 +60,13 @@ export type WorkspaceAction =
     selection?: { start: number; end: number; text: string } } & WorkspaceFilePin)
   | { type: 'archive'; files: WorkspaceFilePin[] };
 export type WritingFollowUp = { id: string; text: string; references: DiscussionReference[] };
+export type MaterialApproval = { id: string; action: { path: string } & (
+  { type: 'mkdir' } | { type: 'create_material'; text: string } |
+  { type: 'edit_material'; edits: { before: string; after: string }[] }
+) };
+export type MaterialDecision = 'once' | 'turn' | 'deny';
 export interface WritingView {
+  materialApproval?: MaterialApproval | null;
   documentId: string; sceneId: string | null; sourceHash: string;
   range: { label: string; excerpt: string }; hasDraft: boolean; outlineText?: string; outlineDocumentId?: string;
   bookDecisions?: BookDecision[];
@@ -73,7 +79,8 @@ export interface WritingView {
     bookDecisionProposals?: BookDecisionProposal[];
     memorySuggestion?: { id?: string; text: string; quote: string; sourceId: string };
     reviewAction?: ReviewBatch;
-    draftAction?: DraftAction; workspaceAction?: WorkspaceAction; openedWorkspaceFile?: { documentId: string; kind: string } }[];
+    draftAction?: DraftAction; workspaceAction?: WorkspaceAction; openedWorkspaceFile?: { documentId: string; kind: string };
+    materialReceipt?: { path: string; kind: 'material' | 'attachment' | 'directory'; sourceHash?: string } }[];
   composer?: { text: string; saved_at: string | null; references?: DiscussionReference[]; followUps?: WritingFollowUp[] };
   failure?: { code: string; activity: string; requests: number } | null;
   latestRevisionId?: string; revisions: TrialSummary[]; manifest?: WritingManifest;
