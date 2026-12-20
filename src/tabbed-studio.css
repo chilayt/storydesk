@@ -18,8 +18,6 @@
   user-select: none;
   -webkit-app-region: drag;
 }
-.window-caption img { border-radius: 3px; }
-.window-caption small { font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
 .tabbed-studio .sidebar {
   flex: 0 0 231px;
   width: 231px;
@@ -109,15 +107,10 @@
 .tabbed-studio .cowriting-message, .tabbed-studio .cowriting-empty { width: 100%; max-width: 736px; margin-inline: auto; }
 .tabbed-studio .cowriting-empty { border: 0; padding: 8px 0; margin-block: 0; background: transparent; }
 .tabbed-studio .chat-empty .cowriting-chat { justify-content: center; }
-.tabbed-studio .chat-empty .cowriting-transcript { flex: 0 1 auto; }
+.tabbed-studio .chat-empty :is(.cowriting-transcript-wrap, .cowriting-transcript) { flex: 0 1 auto; }
 .tabbed-studio .cowriting-composer { width: 100%; max-width: 768px; margin-inline: auto; padding: 5px 16px 10px; border: 0; }
 .studio-composer-input { border: 1px solid var(--studio-line); border-radius: 13px; background: var(--studio-composer); }
 .studio-composer-input:focus-within { border-color: var(--studio-accent); }
-.studio-material-approval { display: grid; gap: 9px; margin-block: 8px; padding: 12px; border-radius: 12px; background: var(--studio-composer); border: 1px solid var(--studio-line); }
-.studio-material-approval strong { display: flex; align-items: center; gap: 8px; }
-.studio-material-path { overflow-wrap: anywhere; font-size: .9em; }
-.studio-material-approval pre { max-height: 170px; overflow: auto; margin-block: 4px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.studio-material-approval .actions { flex-wrap: wrap; }
 .studio-composer-input .cowriting-compose-footer { margin: 0; padding: 4px 7px 7px; }
 .studio-composer-controls { gap: 5px; margin-inline-start: auto; }
 .studio-composer-controls .writing-voice { margin: 0; gap: 4px; flex-wrap: nowrap; }
@@ -136,7 +129,13 @@
 }
 .tabbed-studio .cowriting-compose-footer :is(.model-trigger, .writing-voice button:not(.voice-stop)):hover:not(:disabled),
 .tabbed-studio .composer-attachment-menu > summary:hover { background: var(--studio-accent-soft); }
-.tabbed-studio .cowriting-compose-footer .model-trigger { max-width: min(24vw, 177px); }
+.tabbed-studio .cowriting-compose-footer .model-trigger { max-width: min(50vw, 238px); }
+.model-trigger > .model-trigger-effort {
+  flex: none;
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid var(--studio-line);
+  color: var(--studio-accent);
+}
 .studio-composer-controls .voice-stop {
   border: 0;
   border-radius: 50%;
@@ -185,11 +184,62 @@
 .cowriting-file-label strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cowriting-file-label small { font-size: 12px; }
 .cowriting-file-card .cowriting-file-action { flex: none; padding: 5px 9px; margin-inline-end: 5px; font-size: 12px; }
-.composer-permission .composer-attachment-options { min-width: 164px; }
-.composer-permission .composer-attachment-options small { padding: 3px 6px; overflow-wrap: anywhere; }
-.tabbed-studio .composer-permission :is(summary[title="本轮可写草稿"], button[aria-pressed="true"]) {
+.composer-permission .composer-attachment-options { width: min(264px, 75vw); }
+.tabbed-studio .composer-permission .composer-attachment-options button { display: grid; gap: 4px; white-space: normal; }
+.composer-permission .composer-attachment-options small { color: var(--studio-muted); font-weight: 400; }
+.composer-permission-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tabbed-studio .composer-permission :is(summary[data-granted="true"], button[aria-pressed="true"]) {
   background: var(--studio-accent-soft); color: var(--studio-accent);
 }
+.studio-composer-input[hidden] { display: none; }
+.composer-file-approval {
+  display: grid; align-content: start; gap: 8px; padding: 13px 4px 4px;
+  border-top: 1px solid var(--studio-line);
+  color: var(--studio-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.composer-file-approval-title, .composer-file-location, .composer-file-targets li {
+  display: flex; align-items: flex-start; gap: 8px;
+}
+.composer-file-approval-title { align-items: center; font-size: 14px; }
+.composer-file-approval svg { flex: none; }
+.composer-file-approval-title svg { color: var(--studio-accent); }
+.composer-file-targets {
+  display: grid; gap: 3px; padding-inline-start: 24px;
+}
+.composer-file-location, .composer-file-approval small { color: var(--studio-muted); font-size: 12px; }
+.composer-file-targets svg { margin-block-start: 2px; color: var(--studio-muted); }
+.composer-file-targets ul { display: grid; gap: 4px; list-style: none; padding: 0; margin: 0; max-height: 72px; overflow: auto; }
+.composer-file-targets li { font-weight: 550; }
+.composer-file-approval summary { cursor: pointer; list-style: none; }
+.composer-file-approval summary::-webkit-details-marker { display: none; }
+.composer-file-preview > summary { display: flex; align-items: center; gap: 5px; width: fit-content; color: var(--studio-muted); }
+.composer-file-preview > summary:hover { color: var(--studio-ink); }
+.composer-file-preview[open] > summary svg { transform: rotate(90deg); }
+.composer-file-diff { margin-block-start: 8px; max-height: min(152px, 21vh); overflow: auto; }
+.composer-file-diff > div {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 214px), 1fr)); gap: 8px; margin-bottom: 8px;
+}
+.composer-file-diff > div > div { min-width: 0; padding: 4px 9px; border-inline-start: 1px solid var(--studio-line); }
+.composer-file-diff pre { margin: 3px 0 0; white-space: pre-wrap; font: inherit; }
+.composer-file-approval-actions {
+  display: grid; gap: 2px; padding-block-start: 3px;
+}
+.tabbed-studio .composer-file-approval-actions > button {
+  display: grid; grid-template-columns: 16px max-content minmax(0, 1fr); align-items: center; gap: 8px;
+  min-height: 34px; padding: 5px 9px; text-align: start; white-space: normal;
+  border-color: transparent; background: transparent; color: var(--studio-ink);
+}
+.composer-file-approval-actions > button > span { font-weight: 600; }
+.composer-file-approval-actions > button > small { justify-self: end; text-align: end; line-height: 1.35; }
+.composer-file-approval-actions > button > svg { color: var(--studio-muted); }
+.tabbed-studio .composer-file-approval-actions > button[data-decision="once"] {
+  background: var(--studio-accent-soft);
+}
+.composer-file-approval-actions > button[data-decision="once"] > svg { color: var(--studio-accent); }
+.tabbed-studio .composer-file-approval-actions > button:hover:not(:disabled) {
+  background: var(--studio-file);
+}
+.composer-file-approval-actions > button:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
 .cowriting-message-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; color: var(--studio-muted); font-size: .71rem; }
 .cowriting-message-actions :is(button, summary) { min-height: 28px; padding: 3px 6px; display: inline-flex; align-items: center; }
 .cowriting-message-actions summary { cursor: pointer; list-style: none; }
@@ -315,7 +365,7 @@
 .creative-task-row > span:last-child { flex: none; white-space: nowrap; color: var(--studio-accent); }
 .tabbed-studio .writing-workarea > .studio-pane-heading[hidden] { display: none; }
 .tabbed-studio .studio-statusbar { min-height: 16px; padding: 2px 3px; }
-.dock-shelf, .dock-extensions { overflow: auto; padding: 10px; }
+.dock-shelf { overflow: auto; padding: 10px; }
 .tabbed-studio .dock-search { display: flex; gap: 5px; align-items: center; margin-bottom: 8px; }
 .dock-search input { flex: 1; width: 100%; }
 .dock-card-grid { display: grid; gap: 5px; grid-template-columns: repeat(auto-fit, minmax(min(139px, 100%), 1fr)); }
@@ -323,10 +373,6 @@
 .dock-card-grid small { color: var(--studio-muted); line-height: 1.45; }
 .dock-detail-list, .dock-attachment-head, .dock-attachment-sources { display: grid; gap: 5px; padding: 8px; }
 .dock-detail-list button { text-align: left; }
-.extension-rule-group { border-top: 1px solid var(--line); margin-top: 8px; padding: 10px 4px 0; }
-.extension-rule-group summary { cursor: pointer; font-weight: 600; }
-.extension-rule-group p, .extension-review-tools p { margin: 4px 0 8px; }
-.extension-rule-group .dock-detail-list { padding-inline: 0; }
 .manuscript-file-toolbar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; }
 .manuscript-file-toolbar .tabs { margin-bottom: 0; }
 .tabbed-studio .manuscript-files .dock-search { display: flex; flex-direction: row; margin: 10px 0; }

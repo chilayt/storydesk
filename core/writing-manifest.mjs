@@ -6,7 +6,7 @@ import { confirmedResearchSettings } from './world-context.mjs';
 import { findLocationReferences } from './location-maps.mjs';
 import { stagePlans } from './stage-plans.mjs';
 
-const fields = { location: '所在地点', identity: '身份', goal: '目标', condition: '身体状态', relationship: '关系', skill: '能力', knowledge: '知情', item_holder: '持有物', appearance: '出场' };
+const fields = { location: '所在地点', identity: '身份', goal: '目标', condition: '身体状态', relationship: '关系', skill: '武学', knowledge: '知情', item_holder: '持有物', appearance: '出场' };
 function describeCharacter(character) {
   const lines = [`人物：${character.name}`];
   if (character.issue) return `${lines[0]}\n\n${character.issue}`;
@@ -158,6 +158,14 @@ export function writingManifest(workspace, source, range, context, { task, words
       add('location', setting.title, setting.excerpt, setting.status, setting.path, place.title + ' · 地点设定');
     }
   }
+  for(const row of input.continuity.disputed||[])add('lookup',row.topic,row.quote,row.status,'',row.rule);
+  for(const lock of input.continuity.constraints||[])add('lookup',lock.topic,lock.rule,'作者批准的本章约束','','不提前写实后章事项');
+  for(const note of input.continuity.provisionalNotes||[]){
+    add('lookup',note.subject+' · 工作笔记',JSON.stringify(note),'未定案','','核对本场信息来源');
+  }
+  for(const row of input.continuity.boundaries||[]){
+    add('character',row.person+' · 第'+row.chapter+'章',row.quote,'历史原文，须核实获知途径',row.path,'人物信息边界');
+  }
   for (const character of input.continuity.characters) {
     add('character', character.name, describeCharacter(character), character.confirmedBaseline ? '已核对基座与适用变化' : '基座未确认或尚无明确资料', '', '人物与关系依据');
   }
@@ -168,7 +176,7 @@ export function writingManifest(workspace, source, range, context, { task, words
   for (const rule of context.writingRules.sources) {
     const status = rule.use === 'scene' ? '写前规则 · 本场适用'
       : rule.use === 'examples' ? '校订判例 · 按词查阅'
-      : rule.use === 'lookup' ? '作品词表 · 按词查阅' : rule.excerpted ? '当前规则 · 摘录' : '当前规则';
+      : rule.use === 'lookup' ? '作品用词 · 按词查阅' : rule.excerpted ? '当前规则 · 摘录' : '当前规则';
     add('rule', rule.title, rule.excerpt, status, rule.path, '使用本轮稿件和任务范围选取');
   }
   for (const card of input.obligations) add('obligation', card.title, JSON.stringify(card, null, 2), '作者场景约定');
@@ -178,6 +186,12 @@ export function writingManifest(workspace, source, range, context, { task, words
   for (const reference of input.task?.references || []) add('reference', reference.title, reference.excerpt, reference.status, reference.path, '作者手动补充');
   for (const { title, path, excerpt, status } of [input.discussionSource, ...(input.discussionReferences || [])].filter(Boolean)) {
     add('reference', title, excerpt, status, path, '作者明确引用给本轮对话');
+  }
+  if (input.neonReply) {
+    const { text, fullLength, partial, sourceChanged } = input.neonReply;
+    const scope = partial ? '实际读取前 ' + text.length + ' / ' + fullLength + ' 字符' : '全文 · ' + fullLength + ' 字符';
+    add('neon', input.neonReply.inherited ? '原对话 · Neon 回复（分支继承）' : '同一对话 · Neon 回复', text, scope, context.neonReplyPath,
+      sourceChanged ? 'Neon 依据的文稿版本已有变化，建议待核对' : '外部复核意见，等作者裁定');
   }
   for (const item of input.memlayerRecall || []) {
     add('memory', `Memlayer · ${item.scope}`, item.text, '本轮读取的已确认记忆', '', item.evidence.length ? `出处编号 · ${item.evidence.join('、')}` : `记忆编号 · ${item.id}`);
@@ -190,11 +204,13 @@ export function writingManifest(workspace, source, range, context, { task, words
   }
   for (const lookup of lookups) add('lookup', lookup.title, JSON.stringify(lookup.result, null, 2).slice(0, 2200), '本轮工具实际查阅');
   const missing = [...(context.omitted || [])];
+  if(input.continuity.selection?.omitted?.length)missing.push('本轮未展开的相关笔记：'+input.continuity.selection.omitted.length+' 条，可按主题补查。');
   for (const place of locations.values()) for (const source of place.settings) {
     if (!source.excerpt) missing.push(source.title + '的原档或摘录位置待核对。');
   }
   if (!input.previousEnding && source.chapter > 1) missing.push('尚无可用的已确认前章结尾，未自动把未确认稿当作正式前情。');
   if (!input.outlines.some(o => o.status === '作者已定卷纲')) missing.push('尚无适用的已定卷纲；已有草案仅作规划参考。');
+  if (!input.style) missing.push('未找到适用的文风卡或写作规则文件。');
   for (const path of context.writingRules.missing) missing.push('当前规则资料不可读 · ' + path);
   if (source.text.length > range.end && range.start === 0 && range.end > 0) missing.push(`本轮正文范围读取前 ${range.end} 字符，未读取后续全文；不能据此认定整章已核对。`);
   const signature = hash(Buffer.from(JSON.stringify([source.id, source.hash, range, context.heads, input.task, input.authorWording,

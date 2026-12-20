@@ -9,7 +9,7 @@ export function WritingCanvas({ documentId, sourceHash, sourceText, title, plann
     disabled: boolean; recovery?: { text: string; baseHash: string } | null;
     onSave: (text: string, expectedHash: string) => Promise<{ hash: string; text: string } | null>;
     onRecover: (text: string, baseHash: string) => Promise<void>; onClearRecovery: () => Promise<void>;
-    onQuote: (text: string) => void; onAnnotate: (selection: WritingSelection, note: string) => Promise<void>;
+    onQuote: (text: string, selection?: WritingSelection) => void; onAnnotate: (selection: WritingSelection, note: string) => Promise<void>;
     onDirty: (dirty: boolean) => void; onLoadReply: () => string; canLoadReply: boolean; onOpenChapter?: () => void; openChapterLabel?: string;
     draft?: boolean; sourcePath?: string; onPublish?: () => void; onCheck?: () => void; fileAction?: React.ReactNode }) {
   const [value, setValue] = useState(sourceText);
@@ -95,7 +95,11 @@ export function WritingCanvas({ documentId, sourceHash, sourceText, title, plann
       : <div className="studio-document-reading" tabIndex={0}>{value ? <Markdown text={value}/> : <p className="studio-muted">还没有内容，可以直接编辑，或把讨论结果整理成大纲。</p>}</div>}
     {editing && selection && <div className="writing-selection"><div className="studio-section-heading"><strong>选中原文 · {selection.quote.length} 字</strong>
       <div className="studio-actions"><button className="text-button" onClick={clearSelection}>取消选段</button>
-        <button onClick={() => { onQuote(selection.quote); if (!note) clearSelection(); }}>选段带回对话</button></div></div>
+        <button onClick={() => {
+          const quote = value.replace(/\r\n?/gu, '\n').slice(selection.start, selection.end);
+          onQuote(quote, !dirty ? { ...selection, quote } : undefined);
+          if (!note) clearSelection();
+        }}>选段带回对话</button></div></div>
       {!planning && !readOnly && <><label htmlFor="writing-annotation-note">对这段的批注</label><textarea id="writing-annotation-note" rows={2} maxLength={800} value={note}
         onChange={e => setNote(e.target.value)} placeholder="例如：意思保留，改得更贴近人物声口。"/>
         {dirty && <p className="studio-muted">请先保存正文，再为准确的保存版本添加批注。</p>}

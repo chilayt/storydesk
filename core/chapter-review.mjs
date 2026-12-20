@@ -1,6 +1,7 @@
 import { AppError, decode, hash, stamp, uid } from './io.mjs';
 import { recordMarkdown } from './catalog.mjs';
 import { verifyFactEvidence } from './evidence.mjs';
+import {questionsAt,updateQuestions,aggregateQuestions} from './hook-questions.mjs';
 import { assertReviewCurrent, recordDecision, reviewScope } from './review.mjs';
 
 const hookStages = new Set(['introduced', 'progressing', 'paid_off']);
@@ -32,7 +33,7 @@ function currentRecord(workspace, record, expectedRevision) {
 }
 
 export const chapterReviewMethods = {
-  async decideChapterReview({ id, expectedRevision, accept, title, summary, layer, storyTime, evidenceQuote, hookId, hookRevision, hookStatus }) {
+  async decideChapterReview({ id, expectedRevision, accept, title, summary, layer, storyTime, evidenceQuote, hookId, hookRevision, hookStatus,questions:editedQuestions }) {
     const item = (this.project.chapterReviews || []).find(row => row.id === id);
     if (!item || item.status !== 'pending' || item.revision !== expectedRevision || typeof accept !== 'boolean') {
       throw new AppError('CONFLICT', '此项已处理或有较新版本，请重新打开核对');
@@ -81,8 +82,12 @@ export const chapterReviewMethods = {
       const details = structuredClone(old?.details || {});
       const previous = (details.chapterUpdates || []).filter(update => update.documentId !== document.id || update.sourceHash === document.hash);
       const later = previous.some(update => (update.chapter ?? 0) > chapter) || (old?.details?.paidOffChapter ?? 0) > chapter;
-      const update = { chapter, documentId: document.id, sourceHash: document.hash, eventId: event.id, status: hookStatus, summary: note, evidence, at };
+      const questionChanges=updateQuestions({...details,chapterUpdates:previous},editedQuestions??item.questions??[],chapter,document.text);
+      const update = { ...(questionChanges.length?{questionChanges}:{}),chapter, documentId: document.id, sourceHash: document.hash, eventId: event.id, status: hookStatus, summary: note, evidence, at };
       details.chapterUpdates = [...(details.chapterUpdates || []), update];
+      const questions=questionsAt({...details,chapterUpdates:[...previous,update]},chapter+1);
+      if(questions.length&&!questionChanges.length&&hookStatus==='paid_off')throw new AppError('VALIDATION','请逐项核对本次要回收的问题。');
+      hookStatus=update.status=aggregateQuestions(questions,hookStatus);
       details.relatedEventIds = [...new Set([...(details.relatedEventIds || []), event.id])];
       if (chapter && hookStatus === 'introduced' && !details.introducedChapter) details.introducedChapter = chapter;
       if (chapter && hookStatus === 'paid_off' && !later) details.paidOffChapter = chapter;

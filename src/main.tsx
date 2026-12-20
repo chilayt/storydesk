@@ -9,4 +9,5 @@ import './obligations.css';
 import './cowriting.css';
 import './workspace-shell.css';
 import './tabbed-studio.css';
+import './desktop-redesign.css';
 createRoot(document.getElementById('root')!).render(<App/>);

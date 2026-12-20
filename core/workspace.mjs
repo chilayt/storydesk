@@ -1,14 +1,19 @@
+import {writerProfiles} from './model-connections.mjs';
 import fs from 'node:fs/promises';
+import {validateQuestions,questionsAt,aggregateQuestions} from './hook-questions.mjs';
+import { Exploration } from './exploration.mjs';
+import { checkNewReferences } from './material-organization.mjs';
 import { watch } from 'node:fs';
 import path from 'node:path';
 import { FileStore, AppError, hash, uid, stamp, jsonOr, atomicJson, decode, encode } from './io.mjs';
 import { DEFAULT_SOURCES, WORLD_SOURCE_KINDS, isMapPath, addNovelLibrarySources, discover, importEntities, candidateFields, managedBlock, recordMarkdown, parseRecord, recordBody, replaceRecordHeader, plain, sections } from './catalog.mjs';
 import { SearchIndex } from './index.mjs';
 import { runGate } from './gate.mjs';
-import { splitSource, buildPrompt, requestModel, validateExtraction, FIELD_LABELS } from './analysis.mjs';
+import { splitSource, buildPrompt, listModels, requestModel, validateExtraction, FIELD_LABELS } from './analysis.mjs';
 import { jobMethods } from './jobs.mjs';
 import { chapterReviewMethods, chapterReviewState, isRecordedEvent } from './chapter-review.mjs';
 import { inverseProject } from './undo.mjs';
+import { hasAuthorDraft } from './workspace-actions.mjs';
 import { extraMethods } from './extras.mjs';
 import { indexAppearances } from './appearances.mjs';
 import { wordingMethods, decorateWording } from './wording.mjs';
@@ -32,7 +37,7 @@ import { WRITING_STYLES } from './cowriting-context.mjs';
 import { validateMemlayer, memlayerHealth, memlayerScopes,
   listMemlayerCandidates, proposeMemlayerCandidate, reviewMemlayerCandidate,
   retractMemlayerFact, listMemlayerFacts } from './memlayer-client.mjs';
-import { connectionBase, writingModel, WRITING_OUTPUT_LIMIT } from './model-connections.mjs';
+import { analysisProvider, codexModelId, connectionBase, goModelIds, isGoBase, isOpenAIBase, modelNames, openAIWritingEfforts, updateModelProvider, validateGoModelIds, writingModel, WRITING_OUTPUT_LIMIT } from './model-connections.mjs';
 import { SOURCE_ROUTE_FILE, prepareSourceCatalog, reconcileSourceCatalog, sourceLifecycleMethods } from './source-lifecycle.mjs';
 import { LOCATION_MAP_INDEX, loadLocationMaps } from './location-maps.mjs';
 import { draftMethods, nextWritingChapter } from './drafts.mjs';
@@ -44,13 +49,28 @@ const copy = v => structuredClone(v);
 const valueText = v => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 const chapterSort = (a, b) => (a.latest_only ? Infinity : a.source_chapter ?? 0) - (b.latest_only ? Infinity : b.source_chapter ?? 0) || (a.start ?? 0) - (b.start ?? 0) || String(a.event_created_at || '').localeCompare(String(b.event_created_at || ''));
 const BASE_TOKEN_LIMIT = 120000;
+const writingModelId = ({ key, baseUrl, model }) => JSON.stringify([key, baseUrl, model]);
+const writingSettingsKey = settings => JSON.stringify([
+  settings.writingModel, settings.ai, settings.modelProviderProfiles, settings.disabledModelProviders,
+  settings.goModelIds, settings.goModelNames, settings.writingEfforts, settings.showLocalModelProvider,
+]);
+function applyWritingEffort(settings, profile, effort) {
+  const efforts = { ...settings.writingEfforts };
+  const id = writingModelId(profile);
+  if (effort === null) delete efforts[id];
+  else efforts[id] = effort;
+  settings.writingEfforts = efforts;
+}
 const RECORD_KINDS = new Set(['plot_arc', 'hook', 'location', 'organization', 'item', 'decision', 'knowledge']);
 function cleanName(name) { if (typeof name !== 'string' || !name.trim() || name.length > 120 || /[\0\r\n]/.test(name)) throw new AppError('VALIDATION', '名称不能为空或包含换行'); return name.trim(); }
 
 export class Workspace {
-  constructor(root, { notify = () => {}, getKey = async () => '', fetcher, localPresets = [], externalGate = true } = {}) {
-    this.externalGate = externalGate;
-    this.store = new FileStore(root); this.notify = notify; this.getKey = getKey; this.fetcher = fetcher;
+  constructor(root, { notify = () => {}, getKey = async () => '', fetcher, localPresets = [], externalGate = true, reviewWithNeon, openPublicPage, codex, memoryRuntime } = {}) {
+    this.externalGate = externalGate; this.store = new FileStore(root); this.notify = notify; this.getKey = getKey; this.fetcher = fetcher;
+    this.reviewWithNeon = reviewWithNeon;
+    this.openPublicPage = openPublicPage;
+    this.codex = codex;
+    this.memoryRuntime = memoryRuntime;
     this.localPresets = localPresets;
     this.project = null; this.documents = []; this.events = []; this.baselines = {}; this.records = []; this.memories = []; this.obligationCards = []; this.obligationChecks = [];
     this.queue = Promise.resolve(); this.controllers = new Map(); this.watcher = null; this.checking = false;
@@ -82,13 +102,23 @@ export class Workspace {
       }
     }
     this.project = project;
-    for (const job of project.jobs) if (['running', 'applying'].includes(job.status)) { job.status = 'interrupted'; job.error = '程序中断；可从已保存的源版本重新运行'; }
+    this.exploration = new Exploration(this);
+    await this.exploration.init();
+    for (const job of project.jobs) if (['running', 'applying', 'queued'].includes(job.status)) {
+      delete job.pauseRequested;
+      job.status = 'interrupted'; job.error = '程序中断；可从已保存的源版本重新运行';
+    }
     for (const run of project.memoryRuns || []) if (['prepared', 'requested'].includes(run.status)) { run.status = 'interrupted'; run.finished_at = stamp(); }
     this.index = new SearchIndex(await this.store.resolve('_创作管理/缓存/index.sqlite'));
     await this.index.open(); await this.refresh(true); return this.summary();
   }
   exclusive(fn) { const task = this.queue.then(fn); this.queue = task.catch(() => {}); return task; }
-  async close() { this.closing = true; if (this.watcher) clearInterval(this.watcher); for (const watcher of this.directoryWatchers.values()) watcher.close(); for (const c of this.controllers.values()) c.abort(); for (let n = 0; this.controllers.size && n < 1000; n++) await new Promise(r => setTimeout(r, 10)); await this.queue; this.index?.close(); await this.store.close(); }
+  async close() { this.closing = true; if (this.watcher) clearInterval(this.watcher); for (const watcher of this.directoryWatchers.values()) watcher.close(); for (const c of this.controllers.values()) c.abort(); await this.exploration?.close(); for (let n = 0; this.controllers.size && n < 1000; n++) await new Promise(r => setTimeout(r, 10)); await this.queue; this.index?.close(); await this.store.close(); }
+  missionResults({taskId}) { return this.exploration.list(taskId); }
+  missionStop({taskId,id,op}) {
+    if(!['pause','cancel'].includes(op))throw new AppError('VALIDATION','请选择暂停或取消。');
+    return this.exploration.control(taskId,id,op);
+  }
   startWatching() {
     if (this.watcher) return;
     this.installWatchers().catch(() => {});
@@ -252,9 +282,80 @@ export class Workspace {
     if (this.project.approvals.some(a => a.documentId === d.id && a.sceneId && a.sourceHash === d.hash)) return 'partial';
     return d.kind === 'draft' ? 'draft' : 'unconfirmed';
   }
-  agentProfile() { return writingModel(this.project.settings, this.localPresets); }
+  agentProfile(interactive = false, settings = this.project.settings) {
+    const profile = writingModel(!interactive && codexModelId(settings.writingModel)
+      ? { ...settings, writingModel: 'analysis' } : settings, this.localPresets);
+    if (!interactive) return profile;
+    const saved = settings.writingEfforts?.[writingModelId(profile)];
+    const goEfforts = isGoBase(profile.baseUrl) && this.goEffortCatalog?.efforts;
+    const known = isOpenAIBase(profile.baseUrl) ? openAIWritingEfforts(profile.model).efforts
+      : goEfforts ? (Object.hasOwn(goEfforts, profile.model) ? goEfforts[profile.model] : []) : undefined;
+    if (typeof saved === 'string' && /^[a-z][a-z0-9_-]{0,23}$/u.test(saved) &&
+        (!known || known.includes(saved))) profile.reasoningEffort = saved;
+    return profile;
+  }
+  async writerOptions(key) {
+    const profiles=writerProfiles(this.project.settings);
+    if(!key)return {choices:[...profiles.values()].map(({ai,...row})=>row)};
+    const option=profiles.get(key);
+    if(!option)throw new AppError('AI_CONFIG','本书没有启用该执笔模型，请重新选择。');
+    return this.writingEffortStatus(option.ai);
+  }
+  async writingEffortStatus(profile = this.agentProfile(true)) {
+    if (profile.provider === 'codex') return this.codex?.status(profile.model);
+    if (!profile.enabled || !profile.baseUrl || !profile.model) return { efforts: [] };
+    if (isOpenAIBase(profile.baseUrl)) return openAIWritingEfforts(profile.model);
+    if (isGoBase(profile.baseUrl)) {
+      if (!this.goEffortCatalog || this.goEffortCatalog.expires < Date.now()) {
+        // This is the public model catalog. No key or story context is needed.
+        const { efforts } = await listModels(profile, '', this.fetcher);
+        this.goEffortCatalog = { efforts, expires: Date.now() + 5 * 60_000 };
+      }
+      const { efforts } = this.goEffortCatalog;
+      return { efforts: Object.hasOwn(efforts, profile.model) ? efforts[profile.model] : [] };
+    }
+    // llama.cpp-compatible services expose the active Jinja template in /props.
+    // A compatible chat endpoint alone tells us nothing about thinking controls.
+    try {
+      const url = new URL('/props', profile.baseUrl);
+      const response = await (this.fetcher || fetch)(url.href, {
+        method: 'GET', signal: AbortSignal.timeout(2200), redirect: 'error',
+      });
+      if (!response.ok) return { efforts: [] };
+      const info = await response.json();
+      const sameModel = info.model_alias === profile.model;
+      const supportsThinking = typeof info.chat_template === 'string' && /\benable_thinking\b/u.test(info.chat_template);
+      return { efforts: sameModel && supportsThinking ? ['enabled', 'disabled'] : [] };
+    } catch {
+      return { efforts: [] };
+    }
+  }
+  async selectWritingEffort({ key, baseUrl, model, effort }) {
+    if (this.controllers.size) throw new AppError('BUSY', '请先完成或停止正在运行的 AI 任务。');
+    const profile = this.agentProfile(true);
+    const id = writingModelId(profile);
+    if (writingModelId({ key, baseUrl, model }) !== id) {
+      throw new AppError('AI_CONFIG', '模型已切换，请重新选择思考档位。');
+    }
+    if (effort !== null && !(await this.writingEffortStatus(profile))?.efforts?.includes(effort)) {
+      throw new AppError('AI_CONFIG', '当前模型没有提供这个思考档位，请刷新后再选。');
+    }
+    if (this.controllers.size) throw new AppError('BUSY', '请先完成或停止正在运行的 AI 任务。');
+    const next = copy(this.project);
+    applyWritingEffort(next.settings, profile, effort);
+    next.settings.writingSettingsVersion = uid('model');
+    await this.commit('修改模型思考档位', [], next);
+    return true;
+  }
+  memoryConfig() {
+    const legacy = this.project.settings.memlayer;
+    if (!this.memoryRuntime || legacy?.enabled === false) return legacy;
+    const baseUrl = this.memoryRuntime();
+    const sharedProject = legacy?.enabled && /^shared_[a-zA-Z0-9_-]{1,70}$/u.test(legacy.sharedProject) ? legacy.sharedProject : '';
+    return { enabled: true, baseUrl, sharedProject, unavailable: !baseUrl };
+  }
   async memlayerStatus() {
-    const config = validateMemlayer(this.project.settings.memlayer);
+    const config = this.memoryConfig() || validateMemlayer();
     const health = await memlayerHealth(config);
     if (health.status !== 'ready') return { ...config, ...health };
     const workId = this.project.id;
@@ -267,7 +368,7 @@ export class Workspace {
     return { ...config, ...health, status, available, message: failure?.reason?.message };
   }
   async memlayerMemory({ scope = 'work', offset = 0, search = '', authorNotesOnly = false } = {}) {
-    const config = this.project.settings.memlayer;
+    const config = this.memoryConfig();
     const workId = this.project.id;
     const scopes = memlayerScopes(config, workId);
     const [candidates, page] = await Promise.all([
@@ -278,10 +379,10 @@ export class Workspace {
   }
   async memlayerPropose({ scope, text, sourceId, documentId, sceneId, taskId }) {
     const { source } = await this.readResearchDiscussion({ documentId, sceneId, taskId, messageId: sourceId, authorOnly: true });
-    return proposeMemlayerCandidate(this.project.settings.memlayer, { workId: this.project.id, scope, text, sourceId: source.messageId });
+    return proposeMemlayerCandidate(this.memoryConfig(), { workId: this.project.id, scope, text, sourceId: source.messageId });
   }
   async memlayerReview({ scope, decision, id, hash, text, supersedesFactId, expectedTargetHash, reason }) {
-    const config = this.project.settings.memlayer;
+    const config = this.memoryConfig();
     const input = { workId: this.project.id, scope, decision, id, hash, supersedesFactId, expectedTargetHash, reason };
     if (decision !== 'replace') return reviewMemlayerCandidate(config, input);
     const rows = await listMemlayerCandidates(config, input);
@@ -294,7 +395,22 @@ export class Workspace {
     return replacement;
   }
   async memlayerRetract({ scope, factId, reason }) {
-    return retractMemlayerFact(this.project.settings.memlayer, { workId: this.project.id, scope, factId, reason });
+    return retractMemlayerFact(this.memoryConfig(), { workId: this.project.id, scope, factId, reason });
+  }
+  async memlayerEdit({ scope = 'work', factId, expectedHash, text }) {
+    if (typeof factId !== 'string' || !factId || factId.length > 110 || !/^[a-f0-9]{64}$/u.test(expectedHash || '')) {
+      throw new AppError('VALIDATION', '请选择要编辑的现行记忆。');
+    }
+    const config = this.memoryConfig();
+    const input = { workId: this.project.id, scope };
+    const { facts } = await listMemlayerFacts(config, { ...input, search: factId, authorNotesOnly: true });
+    const original = facts.find(fact => fact.id === factId);
+    if (!original || original.reviewHash !== expectedHash) throw new AppError('CONFLICT', '这条记忆已变化，请刷新后再编辑。');
+    if (original.text === String(text || '').trim()) return original;
+    const candidate = await proposeMemlayerCandidate(config, { ...input, text, sourceId: 'author-edit:' + factId,
+      suggestedFactId: factId, suggestedAction: 'replace' });
+    return reviewMemlayerCandidate(config, { ...input, decision: 'approve-replacement', id: candidate.id,
+      hash: candidate.hash, supersedesFactId: factId, targetHash: expectedHash });
   }
   summary() {
     const outlineApprovals = chapterOutlineApprovals(this);
@@ -308,7 +424,7 @@ export class Workspace {
       hiddenChapterMaterials: this.project.hiddenChapterMaterials || [],
       locationMaps: this.locationMaps?.places || [], locationMapIssue: this.locationMaps?.issue,
       wordingDecisions: this.project.wordingDecisions || [], revisionTasks: this.project.revisionTasks || [], aiAssistanceUsage: this.project.aiAssistanceUsage || [], memories: this.memories.map(m => ({ ...m, consumedBy: m.lifetime === 'once' ? this.project.memoryRuns?.find(r => r.requests?.length && r.selected.some(s => s.id === m.id))?.id || null : null })), memoryRuns: [...(this.project.memoryRuns || [])].reverse().slice(0, 100), obligationCards:this.obligationCards, obligationChecks:this.obligationChecks,modelTest:this.project.modelTest||null };
-    return { ...reviewData, writingModel: this.agentProfile(), localPresets: this.localPresets, id: this.project.id, name: this.project.name, root: this.store.root, era: this.project.settings.era, documents: docs, characters: this.project.characters.filter(c => c.status !== 'merged').map(c => ({ ...c, baselineConfirmed: !!this.baselines[c.id], fields: this.baselines[c.id]?.fields || [], sourceMissing: !docs.some(d => d.id === c.primarySourceId) && !!c.primarySourceId })), sources: this.project.sources, settings: { ...this.project.settings, gate: this.externalGate ? this.project.settings.gate : { ...this.gateConfiguration(), required: false } }, approvals: this.project.approvals, jobs: this.project.jobs, proposals: this.project.proposals, locks: this.project.locks, checks: this.project.checks.map(c=>decorateWording(c,this.project)), scenes: this.project.scenes, events: this.events, records: this.records, externalChanges: this.project.externalChanges, identityConflicts: this.project.identityConflicts || [], settingMeta: this.project.settingMeta || {}, recovery: this.recovery, reader: this.project.reader, stats: { documents: docs.length, chapters: chapters.length, confirmed: chapters.filter(d => d.status === 'confirmed').length, latestFile: Math.max(0, ...chapters.map(d => d.chapter || 0)), characters: this.project.characters.filter(c => c.status !== 'merged').length, candidates: this.project.characters.filter(c => c.status === 'candidate').length, baselines: Object.keys(this.baselines).length, pending: this.project.proposals.filter(p => p.status === 'pending').length + chapterReviews.filter(row => row.status === 'pending').length, external: Object.keys(this.project.externalChanges).length, events: this.events.filter(isRecordedEvent).length } };
+    return { ...reviewData, writingModel: this.agentProfile(true), localPresets: this.localPresets, id: this.project.id, name: this.project.name, root: this.store.root, era: this.project.settings.era, documents: docs, characters: this.project.characters.filter(c => c.status !== 'merged').map(c => ({ ...c, baselineConfirmed: !!this.baselines[c.id], fields: this.baselines[c.id]?.fields || [], sourceMissing: !docs.some(d => d.id === c.primarySourceId) && !!c.primarySourceId })), sources: this.project.sources, settings: {...this.project.settings, gate:this.externalGate ? this.project.settings.gate : {...this.gateConfiguration(),required:false}}, approvals: this.project.approvals, jobs: this.project.jobs, proposals: this.project.proposals, locks: this.project.locks, checks: this.project.checks.map(c=>decorateWording(c,this.project)), scenes: this.project.scenes, events: this.events, records: this.records, externalChanges: this.project.externalChanges, identityConflicts: this.project.identityConflicts || [], settingMeta: this.project.settingMeta || {}, recovery: this.recovery, reader: this.project.reader, stats: { documents: docs.length, chapters: chapters.length, confirmed: chapters.filter(d => d.status === 'confirmed').length, latestFile: Math.max(0, ...chapters.map(d => d.chapter || 0)), characters: this.project.characters.filter(c => c.status !== 'merged').length, candidates: this.project.characters.filter(c => c.status === 'candidate').length, baselines: Object.keys(this.baselines).length, pending: this.project.proposals.filter(p => p.status === 'pending').length + chapterReviews.filter(row => row.status === 'pending').length, external: Object.keys(this.project.externalChanges).length, events: this.events.filter(isRecordedEvent).length } };
   }
   doc(id) { const d = this.documents.find(d => d.id === id); if (!d) throw new AppError('NOT_FOUND', '此文档尚未登记或已移除'); return d; }
   character(id) { const c = this.project.characters.find(c => c.id === id); if (!c) throw new AppError('NOT_FOUND', '人物不存在'); return c; }
@@ -487,13 +603,29 @@ export class Workspace {
   async selectWritingModel({ key, model, baseUrl, modelList }) {
     if (this.controllers.size) throw new AppError('BUSY', '请先完成或停止正在运行的 AI 任务。');
     if (typeof key !== 'string' || !key) throw new AppError('AI_CONFIG', '请选择一个可用模型。');
+    const codex = codexModelId(key);
+    if (codex) {
+      const status = await this.codex?.status(codex);
+      if (!status?.ready) throw new AppError('CODEX_UNAVAILABLE', status?.message || '本机 Codex 当前不可用。');
+      if (this.controllers.size) throw new AppError('BUSY', '请先完成或停止正在运行的 AI 任务。');
+    }
     if (key !== 'analysis') return this.updateSettings({ writingModel: key });
-    const ai = this.project.settings.ai;
-    if (!ai.enabled || !ai.baseUrl || ai.baseUrl !== baseUrl || typeof model !== 'string' ||
+    const settings = this.project.settings;
+    const provider = analysisProvider({ baseUrl });
+    const current = analysisProvider(settings.ai);
+    const ai = current === provider ? settings.ai : settings.modelProviderProfiles?.[provider];
+    if (!ai?.enabled || !ai.baseUrl || ai.baseUrl !== baseUrl || settings.disabledModelProviders?.includes(provider) || typeof model !== 'string' ||
         !model.trim() || model.length > 200 || /[\r\n\0]/u.test(model)) {
       throw new AppError('AI_CONFIG', '模型连接已变化，请重新读取列表后选择。');
     }
-    return this.updateSettings({ writingModel: key, ai: { ...ai, model, modelList } });
+    if (isGoBase(ai.baseUrl) && !goModelIds(this.project.settings).includes(model)) {
+      throw new AppError('AI_CONFIG', '请先在作品设置的「OpenCode Go 模型」中添加这个模型。');
+    }
+    if (provider === 'openai' && ![ai.model, ...(ai.modelList || [])].includes(model)) {
+      throw new AppError('AI_CONFIG', '请先在模型设置将这个型号加入 OpenAI API 的模型列表。');
+    }
+    return this.updateSettings({ writingModel: key, ai: { ...ai, model,
+      modelList: provider === 'openai' ? ai.modelList : modelList ?? ai.modelList } });
   }
   async installModernIndustrialRules() {
     if (this.controllers.size) throw new AppError('BUSY', '请等当前模型任务结束后再配置本作品规则。');
@@ -507,7 +639,7 @@ export class Workspace {
     const card = await this.store.read(modernIndustrialRulePath);
     if (card && ruleHash && this.project.settings.writingRulePack === modernIndustrialPack &&
         rules.ruleSources?.some(source => source.path === modernIndustrialRulePath)) return this.summary();
-    const fallback = this.documents.find(d => d.kind === 'rule' && /(?:文风卡|写作规则)\.md$/u.test(d.path));
+    const fallback = this.documents.find(d => d.kind === 'rule' && d.path !== modernIndustrialRulePath && /(?:文风卡|写作规则)\.md$/u.test(d.path));
     const legacySources = (rules.ruleFiles?.length ? rules.ruleFiles : fallback ? [fallback.path] : [])
       .map(path => ({ path, group: 'style', use: 'core', label: path.split('/').at(-1) }));
     const ruleSources = rules.ruleSources?.length ? [...rules.ruleSources] : legacySources;
@@ -515,7 +647,11 @@ export class Workspace {
       path: modernIndustrialRulePath, group: 'style', use: 'core', label: '现代工业写作规则', unabridged: true,
     });
     const next = copy(this.project);
-    next.settings.writingStyle = 'modern';
+    if (next.settings.writingRulePack !== modernIndustrialPack) next.settings.beforeIndustrialRules = {
+      preDeliveryStyleReview: rules.preDeliveryStyleReview,
+      preDeliveryChecks: rules.preDeliveryChecks,
+      wordingPolicy: rules.wordingPolicy,
+    };
     next.settings.writingRulePack = modernIndustrialPack;
     const nextRules = { wording: [], ...rules, wordingPolicy: 'work', preDeliveryStyleReview: true, preDeliveryChecks: modernIndustrialChecks, ruleSources };
     const changes = [{ path: manuscriptRulesPath, expectedHash: ruleHash, text: JSON.stringify(nextRules, null, 2) + '\n' }];
@@ -523,8 +659,30 @@ export class Workspace {
     await this.commit('启用现代工业写作规则', changes, next);
     return this.summary();
   }
-  async updateSettings(input) {
+  async disableModernIndustrialRules() {
+    if (this.controllers.size) throw new AppError('BUSY', '请等当前模型任务结束后再配置本作品规则。');
+    if (this.project.settings.writingRulePack !== modernIndustrialPack) return this.summary();
+    const { rules, ruleHash } = await readManuscriptRules(this.store);
     const next = copy(this.project);
+    const previous = next.settings.beforeIndustrialRules;
+    delete next.settings.writingRulePack;
+    delete next.settings.beforeIndustrialRules;
+    const nextRules = { ...rules, ruleSources: (rules.ruleSources || []).filter(row => row.path !== modernIndustrialRulePath),
+      ruleFiles: rules.ruleFiles?.filter(file => file !== modernIndustrialRulePath),
+      preDeliveryChecks: rules.preDeliveryChecks?.filter(check => check !== 'industrial_exposition') };
+    if (previous && JSON.stringify(rules.preDeliveryChecks) === JSON.stringify(modernIndustrialChecks)) {
+      nextRules.preDeliveryChecks = previous.preDeliveryChecks;
+      if (rules.preDeliveryStyleReview === true) nextRules.preDeliveryStyleReview = previous.preDeliveryStyleReview;
+    }
+    if (previous && rules.wordingPolicy === 'work') nextRules.wordingPolicy = previous.wordingPolicy;
+    await this.commit('停用现代工业写作规则', [
+      { path: manuscriptRulesPath, expectedHash: ruleHash, text: JSON.stringify(nextRules, null, 2) + '\n' },
+    ], next);
+    return this.summary();
+  }
+  async updateSettings(input, mobileSelection) {
+    const next = copy(this.project);
+    if (input.modelProvider && this.controllers.size) throw new AppError('BUSY', '请等当前模型任务结束后再修改服务商。');
     if (input.name !== undefined) next.name = cleanName(input.name);
     if (input.era !== undefined) next.settings.era = String(input.era).slice(0, 500);
     if (input.parentWork !== undefined) next.settings.parentWork = String(input.parentWork).slice(0, 200);
@@ -533,18 +691,54 @@ export class Workspace {
       next.settings.writingStyle = input.writingStyle;
     }
     if (input.writingModel !== undefined) {
-      if (input.writingModel !== 'analysis' && !this.localPresets.some(preset => preset.id === input.writingModel && preset.available)) {
+      const codex = codexModelId(input.writingModel);
+      if (input.writingModel !== 'analysis' && !codex && !this.localPresets.some(preset => preset.id === input.writingModel && preset.available)) {
         throw new AppError('AI_CONFIG', '请选择已有的本机写作模型或沿用剧情分析模型');
+      }
+      const disabled = next.settings.disabledModelProviders || [];
+      const provider = codex ? 'codex' : 'local';
+      if (input.writingModel !== 'analysis' && disabled.includes(provider)) {
+        throw new AppError('AI_CONFIG', '请先在模型设置中重新添加该服务商。');
       }
       next.settings.writingModel = input.writingModel;
     }
     if (input.memlayer !== undefined) next.settings.memlayer = validateMemlayer(input.memlayer);
+    let profile;
     if (input.ai) {
       const old = next.settings.ai; const ai = input.ai;
       const aiModelList = Array.isArray(ai.modelList)
         ? [...new Set(ai.modelList.map(v => String(v ?? '').trim()).filter(v => v && v.length <= 200))].slice(0, 300)
         : Array.isArray(old.modelList) ? old.modelList : [];
-      next.settings.ai = { ...old, enabled: !!ai.enabled, baseUrl: connectionBase(String(ai.baseUrl || '').trim()), model: String(ai.model || '').trim(), modelList: aiModelList, maxOutputTokens: Math.max(256, Math.min(Math.trunc(Number(ai.maxOutputTokens)) || 8192, WRITING_OUTPUT_LIMIT)), maxTokensPerJob: Math.max(1000, Math.min(Number(ai.maxTokensPerJob) || old.maxTokensPerJob, 2000000)), dailyTokenLimit: Math.max(1000, Math.min(Number(ai.dailyTokenLimit) || old.dailyTokenLimit, 10000000)) };
+      profile = { ...old, enabled: !!ai.enabled, baseUrl: connectionBase(String(ai.baseUrl || '').trim()), model: String(ai.model || '').trim(), modelList: aiModelList, maxOutputTokens: Math.max(256, Math.min(Math.trunc(Number(ai.maxOutputTokens)) || 8192, WRITING_OUTPUT_LIMIT)), maxTokensPerJob: Math.max(1000, Math.min(Number(ai.maxTokensPerJob) || old.maxTokensPerJob, 2000000)), dailyTokenLimit: Math.max(1000, Math.min(Number(ai.dailyTokenLimit) || old.dailyTokenLimit, 10000000)) };
+      if (ai.modelNames !== undefined) profile.modelNames = modelNames([...new Set([profile.model, ...profile.modelList].filter(Boolean))], ai.modelNames);
+    }
+    if (input.goModelIds !== undefined) next.settings.goModelIds = validateGoModelIds(input.goModelIds);
+    if (input.goModelNames !== undefined) next.settings.goModelNames = modelNames(goModelIds(next.settings), input.goModelNames);
+    const ai = profile || next.settings.ai;
+    if ((input.ai || input.goModelIds !== undefined) && ai.enabled && isGoBase(ai.baseUrl)) {
+      const ids = goModelIds(next.settings);
+      if (!ai.model || (input.goModelIds !== undefined && !ids.includes(ai.model))) ai.model = ids[0];
+    }
+    if (input.modelProvider || profile) updateModelProvider(next.settings, input.modelProvider, profile);
+    if(input.writerChoice!==undefined){
+      if(this.controllers.size)throw new AppError('BUSY','等本轮完成后再更换执笔模型。');
+      if(input.writerChoice===null)delete next.settings.writerChoice;
+      else{
+        const {key,effort=null}=input.writerChoice;
+        if(!writerProfiles(next.settings).has(key))throw new AppError('AI_CONFIG','请先在服务商中启用这个模型。');
+        if(effort!==null&&!(await this.writerOptions(key)).efforts?.includes(effort))
+          throw new AppError('AI_CONFIG','该执笔模型不支持这个思考档位。');
+        next.settings.writerChoice={key,effort};
+      }
+    }
+    if (mobileSelection?.effortId !== undefined) applyWritingEffort(next.settings, mobileSelection.profile, mobileSelection.effortId);
+    if (mobileSelection || writingSettingsKey(next.settings) !== writingSettingsKey(this.project.settings)) {
+      next.settings.writingSettingsVersion = uid('model');
+    }
+    if (mobileSelection) {
+      const { requestId, fingerprint } = mobileSelection;
+      next.mobileModelSettingsReceipts = [...(next.mobileModelSettingsReceipts || []).slice(-63),
+        { requestId, fingerprint, version: next.settings.writingSettingsVersion }];
     }
     if (input.gate && this.externalGate) next.settings.gate = { ...next.settings.gate, enabled: next.settings.gate.required || !!input.gate.enabled, python: String(input.gate.python || ''), defaultCard: String(input.gate.defaultCard || '') };
     if (input.sources) {
@@ -568,6 +762,13 @@ export class Workspace {
     if (old && old.revision !== expectedRevision) throw new AppError('CONFLICT', '资料版本已变化');
     for (const p of participants) this.character(p);
     if (!details || typeof details !== 'object' || Array.isArray(details) || JSON.stringify(details).length > 30000) throw new AppError('VALIDATION', '结构化资料格式无效或超过限制');
+    if(kind==='hook'&&details.questions){
+      validateQuestions(details.questions);
+      const current=questionsAt(details);
+      validateQuestions(current);
+      if(status==='paid_off'&&aggregateQuestions(current,status)!=='paid_off')throw new AppError('VALIDATION','这组伏笔仍有未解问题，请逐项核对。');
+      if(details.questions.some(q=>!q.id))throw new AppError('VALIDATION','每个伏笔问题需要稳定编号');
+    }
     if (kind === 'plot_arc') validateStageDetails(details, this.events, old?.details);
     for (const key of ['initialHolderId', 'currentHolderId', 'knowerId', 'informerId']) if (details[key]) this.character(details[key]);
     for (const member of details.members || []) { this.character(member.characterId); if (member.fromChapter && member.toChapter && member.toChapter < member.fromChapter) throw new AppError('VALIDATION', '离开章节不能早于加入章节'); }
@@ -593,18 +794,43 @@ export class Workspace {
     const result = decorateWording(await runGate(this.store, d, this.gateConfiguration(), options), this.project);
     return this.exclusive(async () => { this.project.checks = [...this.project.checks.slice(-199), result]; await this.persist(); return result; });
   }
-  async undoBatch(id) {
+  async undoBatch(id, owner) {
+    if (this.controllers.size && !(owner && this.controllers.size === 1 && this.controllers.get(owner.key) === owner.controller)) {
+      throw new AppError('BUSY', '请等当前任务结束后再撤销批次。');
+    }
     const record = (await this.store.history()).find(r => r.id === id && r.status === 'committed');
     if (!record) throw new AppError('RESTORE', '只能撤销已完成批次');
+    if(record.label==='整理作品资料')await checkNewReferences(this,record);
     const changes = []; let next = copy(this.project);
     for (let i = 0; i < record.files.length; i++) {
       const f = record.files[i];
+      const doc = this.documents.find(row => row.path === f.path);
+      if (doc && await hasAuthorDraft(this, doc)) throw new AppError('UNSAVED_DRAFT', '这批文件含有手改，请先处理恢复稿。');
       const b = f.beforeHash ? await this.store.read(`_创作管理/历史/${id}/${i}.before`) : null;
       const a = f.afterHash ? await this.store.read(`_创作管理/历史/${id}/${i}.after`) : null;
       if ((b ? hash(b) : null) !== f.beforeHash || (a ? hash(a) : null) !== f.afterHash) throw new AppError('DAMAGED_SNAPSHOT', '批次快照缺失或损坏，停止撤销');
       if (f.path === '_创作管理/project.json') {
         const before = JSON.parse(b.toString()), after = JSON.parse(a.toString());
         next = inverseProject(before, after, this.project);
+        if (record.label === '整理作品资料') {
+          for (const name of new Set([...Object.keys(before.documents), ...Object.keys(after.documents)])) {
+            const old = before.documents[name], saved = after.documents[name];
+            if (old?.id === saved?.id && old?.kind === saved?.kind) continue;
+            const current = this.project.documents[name];
+            if (current?.id !== saved?.id || current?.kind !== saved?.kind || current?.hash !== saved?.hash) {
+              throw new AppError('CONFLICT', '整理后的文档身份或内容已有变化，已停止撤回。');
+            }
+            if (old) next.documents[name] = old;
+            else delete next.documents[name];
+          }
+        }
+        if (record.label === '归档草稿与导入文本' || record.label === '恢复已归档文件') {
+          for (const file of record.files) {
+            const old = before.documents[file.path], saved = after.documents[file.path];
+            if (old && !saved) next.documents[file.path] = old;
+            if (saved && !old && next.documents[file.path]?.id === saved.id) delete next.documents[file.path];
+          }
+        }
         if (record.label === '登记资料新路径') {
           const previousIds = new Set((before.sourceHistory?.moves || []).map(move => move.id));
           for (const move of (after.sourceHistory?.moves || []).filter(item => !previousIds.has(item.id))) {

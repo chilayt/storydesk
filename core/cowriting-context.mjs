@@ -1,18 +1,21 @@
 import { AppError, decode, hash } from './io.mjs';
+import {questionsAt,aggregateQuestions} from './hook-questions.mjs';
+import {sceneKnowledge,knowledgeInstruction} from './scene-knowledge.mjs';
+import {sceneNotes,constraintsFor} from './story-research.mjs';
+import {effectiveFacts,factMeta,viaInstruction,disputedPassages} from './continuity-state.mjs';
+import {earlierPassages,narrativeGuide} from './narrative-audit.mjs';
 import { chapterOutlineApprovals, confirmedVolumeOutlines } from './planning.mjs';
 import { isRecordedEvent } from './chapter-review.mjs';
 import { worldContextVersion } from './world-context.mjs';
 import { stagePlans } from './stage-plans.mjs';
 import { resolveWritingRules, selectWritingRules } from './writing-rules.mjs';
 import { chapterNumber } from './catalog.mjs';
+import writingStyles from './writing-styles.json' with { type: 'json' };
 
 export { findWritingSetting } from './world-context.mjs';
 
-export const WRITING_STYLES = {
-  general: '按作品规则续写；沿用本章的视角、叙事距离和人物声口。',
-  historical: '按作品确认的时代和称谓写作；用人物身份、场合和说话对象校验用词，历史疑点列供作者判断。',
-  modern: '采用贴合人物职业和场景的自然现代汉语，留意时间、地点、器物和信息传播条件。',
-};
+export const WRITING_STYLES = Object.fromEntries(Object.entries(writingStyles).map(([id, style]) => [id, style.instruction]));
+export const writingStyleInstruction = style => Object.hasOwn(WRITING_STYLES, style) ? WRITING_STYLES[style] : WRITING_STYLES.general;
 
 export function writingRange(workspace, document, sceneId) {
   if (document.planning) return { start: 0, end: Math.min(document.text.length, 4100), label: document.title };
@@ -81,16 +84,25 @@ async function storyContinuity(workspace, chapter, readPinned, search, includeLa
     const updates = record.details?.chapterUpdates || [];
     const latest = updates.filter(u => u.chapter < chapter && eventIds.has(u.eventId)).sort((a, b) => b.chapter - a.chapter || b.at.localeCompare(a.at))[0];
     const from = record.details?.introducedChapter;
-    if (updates.length && !latest || from && from >= chapter || !updates.length && !from && !includeLatest && record.status !== 'planned') continue;
+    if (updates.length && !latest && !(from && from < chapter && record.details.questions?.length) || from && from >= chapter || !updates.length && !from && !includeLatest && record.status !== 'planned') continue;
     if (latest && !await pinStoryEvent(workspace, scoped.find(e => e.id === latest.eventId), readPinned)) continue;
     const path = `_创作管理/资料/${record.id}.md`, head = workspace.project.managedHeads?.[path];
     if (!head || !await readPinned(path, head.hash)) continue;
-    const status = latest?.status || (record.details?.paidOffChapter >= chapter && record.status === 'paid_off' ? 'progressing' : record.status);
-    hooks.push({ title: record.title, status, chapter: latest?.chapter ?? from ?? null,
+    const status = latest?.status || (updates.length?'introduced':null) || (record.details?.paidOffChapter >= chapter && record.status === 'paid_off' ? 'progressing' : record.status);
+    const questions=questionsAt(record.details,chapter,u=>eventIds.has(u.eventId));
+    hooks.push({ id:record.id, title: record.title, status:aggregateQuestions(questions,status), chapter: latest?.chapter ?? from ?? null,
+      ...(questions.length?{questions,openQuestions:questions.filter(q=>q.status!=='paid_off').map(q=>q.question)}:{}),
       note: latest?.summary?.slice(0, 160) || '', target: String(record.details?.targetRange || '').slice(0, 100) });
     if (hooks.length >= 3) break;
   }
-  return { events, hooks };
+  const readerOnly=[];
+  for(const f of effectiveFacts(workspace,chapter-1).filter(f=>f.channel==='reader')){
+    const event=workspace.events.find(e=>e.id===f.eventId);
+    if(!event||!await pinStoryEvent(workspace,event,readPinned))continue;
+    readerOnly.push({topic:f.topic,value:f.value,chapter:f.source_chapter,label:'读者知情，不赋予角色'});
+    if(readerOnly.length===4)break;
+  }
+  return { events, hooks,...(readerOnly.length?{readerOnly}:{}) };
 }
 
 async function pinStoryEvent(workspace, event, readPinned) {
@@ -151,7 +163,7 @@ export async function writingContext(workspace, document, range, sceneId, words 
     a.documentId === d.id && a.kind === 'prose' && !a.sceneId && a.sourceHash === d.hash && a.status === 'active'));
   const previous = document.planning && earlierChapters[0] ? earlierChapters[0] : confirmedPrevious;
   const previousText = previous && await readPinned(previous.path, previous.hash);
-  const obligations = document.planning ? { items: [], signature: '' } : workspace.revisionObligations(document.id);
+  const obligations = document.planning || document.detachedCandidate ? { items: [], signature: '' } : workspace.revisionObligations(document.id);
   for (const card of obligations.items) {
     if (await readPinned(`_创作管理/场景义务/${card.id}.md`, card.hash) === null) {
       throw new AppError('CONFLICT', '场景义务已有外部修改，请先核对');
@@ -182,8 +194,8 @@ export async function writingContext(workspace, document, range, sceneId, words 
   const scopedWords = document.text.slice(range.start, range.end) + '\n' + words;
   const approvedDesign = chapterDesigns.find(d => d.id === approvedOutline?.documentId && d.hash === approvedOutline.sourceHash);
   const design = sceneId === 'whole' ? outlines.find(o => o.path === approvedDesign?.path)?.excerpt : '';
-  const writingRules = selectWritingRules(rulesSelection || await resolveWritingRules(workspace, { phase }), chapterScope,
-    scopedWords, { phase, sceneHints: [scopedWords, range.label, design].filter(Boolean).join('\n') });
+  const writingRules = selectWritingRules(rulesSelection || await resolveWritingRules(workspace, { phase, request: words }), chapterScope,
+    scopedWords, { phase, request: words, sceneHints: [scopedWords, range.label, design].filter(Boolean).join('\n') });
   Object.assign(heads, writingRules.heads);
   const volumes = confirmedVolumeOutlines(workspace).filter(({ approval }) =>
     approval.fromChapter <= document.chapter && document.chapter <= approval.toChapter);
@@ -199,8 +211,22 @@ export async function writingContext(workspace, document, range, sceneId, words 
   const includeLatest = document.chapter >= Math.max(1, ...workspace.documents.filter(d => d.kind === 'chapter').map(d => d.chapter || 0));
   const search = words + document.text.slice(Math.max(0, range.start - 500), Math.min(range.end, range.start + 1500)) +
     (previousText?.slice(-430) || '') + (outlines[0]?.excerpt || '');
-  const names = chapterPeople(workspace, search).slice(0, 3).map(id => workspace.character(id).name);
+  const focus=[words,document.text.slice(range.start,range.start+Math.min(3500,range.end-range.start)),outlines[0]?.excerpt].filter(Boolean).join('\n');
+  const names = [...new Set([...chapterPeople(workspace,focus),...chapterPeople(workspace,search)])].slice(0,4).map(id=>workspace.character(id).name);
+  const boundaries=await sceneKnowledge(workspace,chapterScope,focus,readPinned);
+  const dependencies=chapterScope?await constraintsFor(workspace,chapterScope,readPinned,focus):{writer:[],reviewer:[]};
+  const prior=phase==='writing'&&names.length?await earlierPassages(workspace,chapterScope,focus,readPinned,document.id):[];
+  for(const {doc,start,end,quote} of prior){
+    if(!boundaries.some(row=>row.documentId===doc.id&&quote.includes(row.quote)))
+      boundaries.push({person:'待辨认人物',field:'reference',chapter:doc.chapter,documentId:doc.id,path:doc.path,start,end,quote});
+  }
   const continuity = await storyContinuity(workspace, document.chapter, readPinned, search, includeLatest);
+  const ranges=boundaries.map(r=>({id:r.documentId,start:r.start,end:r.end}));
+  if(previousText)ranges.push({id:previous.id,start:Math.max(0,previousText.length-430),end:previousText.length});
+  const unresolved=disputedPassages(workspace.project,workspace.documents,ranges);
+  if(unresolved.length)continuity.disputed=unresolved;
+  const selection={};
+  const hints=await sceneNotes(workspace,chapterScope,focus,readPinned,undefined,continuity.hooks,selection);
   const stages = [];
   let stageBudget = 2800;
   const namedPlans = stagePlans(workspace).filter(plan => words.includes(plan.title));
@@ -216,7 +242,7 @@ export async function writingContext(workspace, document, range, sceneId, words 
   }
   const characterStates = names.length ? (await findWritingFacts(workspace, document.chapter, names, readPinned, { includeLatest })).characters : [];
   return {
-    heads, readPinned, obligations, includeLatest, sceneId, chapterScope, writingRules,
+    heads, readPinned, obligations, includeLatest, sceneId, chapterScope, writingRules,reviewConstraints:dependencies.reviewer,
     confirmedPreviousDocument: previousText && previous === confirmedPrevious ? previous : null,
     input: {
       work: workspace.project.name, chapter: document.title, scope: range.label,
@@ -229,7 +255,10 @@ export async function writingContext(workspace, document, range, sceneId, words 
         : workspace.project.jobs.some(job => job.documentId === previous.id && job.sourceHash === previous.hash && job.reviewPlot &&
           (job.status !== 'completed' || job.pending)) ? '正文已确认，资料变化待核对' : '已确认', excerpt: previousText.slice(-430) } : null,
       outlines,
-      continuity: { ...continuity, characters: characterStates },
+      continuity: { ...continuity, characters: characterStates,selection,
+        ...(dependencies.writer.length?{constraints:dependencies.writer,informationRule:viaInstruction}:{}),
+        ...(chapterScope&&(names.length||hints.length)?{knowledgeInstruction:knowledgeInstruction+narrativeGuide,boundaries,
+          provisionalNotes:hints,scopeNote:'前情摘录供查证。工作笔记和未定计划不能当作人物已知或正式事实。'}:{}) },
       ...(stages.length ? { stagePlans: stages } : {}),
       outlineTitles: candidates.filter(d => !d.chapterMaterial?.chapter || d.chapterMaterial.chapter === chapterScope)
         .slice(0, 10).map(d => d.title),
@@ -277,7 +306,7 @@ export async function findWritingFacts(workspace, chapter, requested, readPinned
     characters.push(matches.length === 1 ? matches[0] : { name, issue: matches.length ? '重名，需作者指定身份' : '无已登记人物' });
   }
   const activeApprovals = new Set(workspace.project.approvals.filter(a => a.status === 'active').map(a => a.id));
-  const facts = workspace.visibleFacts(chapter - 1, { includeLatest, currentOnly: true });
+  const facts = effectiveFacts(workspace,chapter-1,{includeLatest});
   const found = [];
   const nameFor = id => workspace.project.characters.find(person => person.id === id)?.name || '身份待核对';
   for (const c of characters) {
@@ -293,10 +322,10 @@ export async function findWritingFacts(workspace, chapter, requested, readPinned
       : null;
     const changes = [], included = new Set();
     for (const f of facts.filter(f => (f.entity_id === c.id || f.field === 'relationship' && f.value?.otherId === c.id) &&
-      ['occurred', 'ruling'].includes(f.layer)).sort((a, b) => (b.latest_only ? Infinity : b.source_chapter ?? 0) -
+      !f.historical&&f.channel!=='reader'&&(['occurred', 'ruling'].includes(f.layer)||f.channel&&['plan','belief'].includes(f.layer))).sort((a, b) => (b.latest_only ? Infinity : b.source_chapter ?? 0) -
         (a.latest_only ? Infinity : a.source_chapter ?? 0) || (b.start ?? 0) - (a.start ?? 0) ||
         String(b.event_created_at || '').localeCompare(String(a.event_created_at || '')))) {
-      const slot = JSON.stringify([f.entity_id, f.field, f.value?.otherId, f.value?.type, f.value?.skillName]);
+      const slot = JSON.stringify([f.entity_id, f.field, f.topic,f.channel, f.value?.otherId, f.value?.type, f.value?.skillName]);
       if (included.has(slot)) continue;
       const event = workspace.events.find(e => e.id === f.eventId);
       if (!event || !activeApprovals.has(event.approval_id) || !await pinStoryEvent(workspace, event, readPinned)) continue;
@@ -304,7 +333,7 @@ export async function findWritingFacts(workspace, chapter, requested, readPinned
         ? `${nameFor(f.entity_id)} → ${nameFor(f.value.otherId)}：${f.value.type || '关系'}${f.value.attitude ? `（${f.value.attitude}）` : ''}`
         : typeof f.value === 'string' ? f.value : JSON.stringify(f.value);
       if (typeof value !== 'string' || value.length > 160) continue;
-      changes.push({ field: f.field, value, chapter: f.source_chapter, source: f.eventTitle });
+      changes.push({ field: f.field, value, chapter: f.source_chapter, source: f.eventTitle,...factMeta(f) });
       included.add(slot);
       if (changes.length >= 3) break;
     }

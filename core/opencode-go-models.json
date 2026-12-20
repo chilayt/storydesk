@@ -1,0 +1,7 @@
+{
+  "defaults": ["gemini-4-argon", "deepseek-v4.1-flash"],
+  "labels": {
+    "gemini-4-argon": "Gemini 4 Argon",
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash"
+  }
+}

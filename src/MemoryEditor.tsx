@@ -21,10 +21,10 @@ export function MemoryEditor({ ctx, initial, onClose, onSaved }: { ctx: AppConte
       await ctx.refresh(); ctx.notify(row.status === 'confirmed' ? '已保存为适用任务可读取的记忆' : '记忆已保存，尚未启用'); onSaved?.(); onClose();
     } catch (e: any) { setError(e.message); } finally { setBusy(false); }
   }
-  return <Modal title={initial?.id ? '编辑记忆与规则' : '新增记忆与规则'} subtitle="记录你的明确要求。推断出的偏好先留待核对；小说中的人物说法不能成为作者要求。" wide onClose={() => { if (!busy) onClose(); }}>
+  return <Modal title={initial?.id ? '编辑记忆' : '新增记忆'} subtitle="记录你的明确要求。推断出的偏好先留待核对；小说中的人物说法不能成为作者要求。" wide onClose={() => { if (!busy) onClose(); }}>
     <div className="memory-form-grid">
       <label>标题<input aria-label="记忆标题" maxLength={90} value={row.title} onChange={e => change('title', e.target.value)}/></label>
-      <label>规则主题<input aria-label="规则主题" placeholder="如：修订尺度；相同主题会检查冲突" maxLength={90} value={row.topic} onChange={e => change('topic', e.target.value)}/></label>
+      <label>记忆主题<input aria-label="记忆主题" placeholder="如：修订尺度" maxLength={90} value={row.topic} onChange={e => change('topic', e.target.value)}/></label>
       <label>类型<select aria-label="记忆类型" value={row.kind} onChange={e => change('kind', e.target.value)}>{Object.entries(memoryKinds).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
       <label>状态<select aria-label="记忆状态" value={row.status} onChange={e => change('status', e.target.value)}>{['candidate', 'confirmed', 'disabled'].map(k => <option key={k} value={k}>{memoryStates[k]}</option>)}</select></label>
     </div>

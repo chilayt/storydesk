@@ -45,8 +45,8 @@ export function CurrentArchiveJobs({ ctx, chapter, onProposals, onHistory }: { c
       <h2>{g.doc?.title || '其他资料'} <small>{g.items.length} 个当前任务</small></h2>
       <div className="job-list">{(g.items as Job[]).map(job => <section className="job-card panel" key={job.id}>
         <div className="panel-heading"><div><h3>{job.mode === 'prose' ? '成稿归档' : job.mode === 'plan' ? '设计归档' : '基座整理'}</h3>
-          <small>{dateText(job.created_at)} · 当前版 {short(job.sourceHash)}</small></div>
-          {job.status === 'partial' ? <Badge>分析完成 · 待核对</Badge> : <Badge status={job.status}/>}
+          <small>{dateText(job.created_at)} · 当前版 {short(job.sourceHash)}{job.archiveModel?' · '+job.archiveModel:''}</small></div>
+          {job.pauseRequested ? <Badge>正在暂停</Badge> : job.status === 'partial' ? <Badge>分析完成 · 待核对</Badge> : <Badge status={job.status}/>}
         </div>
         <div className="job-progress"><div style={{ width: (job.totalChunks ? job.completedChunks / job.totalChunks * 100 : 0) + '%' }}/></div>
         <div className="job-meta"><span>片段 {job.completedChunks || 0} / {job.totalChunks || '待分批'}</span>
@@ -54,10 +54,15 @@ export function CurrentArchiveJobs({ ctx, chapter, onProposals, onHistory }: { c
           {!!job.usage && <span>{job.usage.total_tokens?.toLocaleString()} Token{job.usage.estimated ? '（估算）' : ''}</span>}</div>
         <JobDiagnostic ctx={ctx} job={job}/>
         <div className="actions">
-          {canRetry(job) && <button disabled={!ctx.work.writingModel.enabled && !job.rawResultAvailable} onClick={() => void retry(job.id)}>
+          {['queued','running'].includes(job.status) && <button disabled={job.pauseRequested}
+            title="保留已完成的片段，当前请求结束后暂停，不再请求下一段"
+            onClick={() => ctx.act(() => ctx.call('pauseJob',{jobId:job.id}),'已请求暂停')}>暂停</button>}
+          {job.status==='paused' && <button onClick={() => ctx.act(() => ctx.call('restartJob',{jobId:job.id}),'已登记继续归档')}>继续归档</button>}
+          {job.status==='waiting_config'&&job.mode==='prose'&&<button onClick={()=>void ctx.act(()=>ctx.call('restartJob',{jobId:job.id,archiveChannel:'neon'}),'已提交本版归档')}>发送本章和相关人物、伏笔给 Neon 归档</button>}
+          {canRetry(job) && <button disabled={!job.archiveModel&&!ctx.work.writingModel.enabled && !job.rawResultAvailable} onClick={() => void retry(job.id)}>
             <Icon name="refresh"/>{job.rawResultAvailable ? '复用结果并继续核对' : '重新运行'}</button>}
           {canRetry(job) && job.rawResultAvailable && <button disabled={!ctx.work.writingModel.enabled} onClick={() => void retry(job.id, true)}>重新调用模型分析</button>}
-          {['queued', 'running', 'waiting_config'].includes(job.status) && <button onClick={() =>
+          {['queued', 'running', 'waiting_config','paused'].includes(job.status) && <button onClick={() =>
             ctx.act(() => ctx.call('cancelJob', { jobId: job.id }), '任务已取消')}>取消任务</button>}
           {!!job.pending && <button className="primary" onClick={() => onProposals(job.documentId)}>处理本章待核对项<Icon name="arrow" size={14}/></button>}
         </div>

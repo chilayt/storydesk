@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 export const hash = value => createHash('sha256').update(value).digest('hex');
 export const uid = prefix => `${prefix}_${randomUUID()}`;
@@ -36,6 +38,27 @@ async function durableWrite(file, bytes) {
 }
 export async function atomicJson(file, value) { await durableWrite(file, Buffer.from(JSON.stringify(value, null, 2))); }
 
+const exec = promisify(execFile);
+const workspaceBusy = () => new AppError('WORKSPACE_BUSY', '此作品已在另一个程序中打开。');
+
+async function lockOwnerIsRunning({ pid, started }) {
+  if (!Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff) return true;
+  try { process.kill(pid, 0); }
+  catch (error) { if (error.code === 'ESRCH') return false; }
+  const acquiredAt = typeof started === 'string' ? Date.parse(started) : NaN;
+  if (process.platform !== 'win32' || !Number.isFinite(acquiredAt)) return true;
+  // PID existence alone cannot identify the process that wrote an old lock.
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    const { stdout } = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+      `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`],
+    { windowsHide: true, timeout: 5000, maxBuffer: 4096 });
+    const processStart = Date.parse(stdout.trim());
+    // Keep the lock on unreadable timestamps and near-equal times.
+    return !Number.isFinite(processStart) || processStart <= acquiredAt + 2000;
+  } catch { return true; }
+}
+
 export class FileStore {
   constructor(root, management = '_创作管理') {
     this.root = path.resolve(root); this.management = management; this.lock = null;
@@ -48,12 +71,13 @@ export class FileStore {
     const lockPath = await this.resolve(`${this.management}/workspace.lock`);
     const old = await jsonOr(lockPath, null);
     if (old) {
-      let live = true;
-      try { process.kill(old.pid, 0); } catch (e) { if (e.code === 'ESRCH') live = false; }
-      if (live) throw new AppError('WORKSPACE_BUSY', '此作品已在另一个程序中打开。');
-      await fs.unlink(lockPath);
+      if (await lockOwnerIsRunning(old)) throw workspaceBusy();
+      const current = await jsonOr(lockPath, null);
+      if (current && (current.pid !== old.pid || current.started !== old.started)) throw workspaceBusy();
+      if (current) await fs.unlink(lockPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
-    this.lock = await fs.open(lockPath, 'wx');
+    try { this.lock = await fs.open(lockPath, 'wx'); }
+    catch (error) { if (error.code === 'EEXIST') throw workspaceBusy(); throw error; }
     await this.lock.writeFile(JSON.stringify({ pid: process.pid, started: stamp() }));
     return this.recover();
   }
@@ -81,9 +105,11 @@ export class FileStore {
     const id = uid('commit'); const dir = await this.resolve(`${this.management}/历史/${id}`);
     const entries = [];
     for (const change of changes) {
-      if (unique.has(change.path)) throw new AppError('DUPLICATE_PATH', '同一批次包含重复目标文件');
-      unique.add(change.path);
-      const target = await this.resolve(change.path); const before = await bytesOrNull(target);
+      const target = await this.resolve(change.path);
+      const key = process.platform === 'win32' ? target.toLowerCase() : target;
+      if (unique.has(key)) throw new AppError('DUPLICATE_PATH', '同一批次包含重复目标文件');
+      unique.add(key);
+      const before = await bytesOrNull(target);
       const actual = before ? hash(before) : null;
       if (actual !== change.expectedHash) throw new AppError('CONFLICT', '文件已被其他操作修改，未覆盖。', { path: change.path, expected: change.expectedHash, actual });
       const after = change.bytes === null ? null : Buffer.isBuffer(change.bytes) ? change.bytes : Buffer.from(change.text ?? change.bytes ?? '');
@@ -133,6 +159,30 @@ export class FileStore {
     }
     return records.sort((a, b) => b.created_at.localeCompare(a.created_at));
   }
+  async replayChanges(record, direction) {
+    const changes = [];
+    for (const [index, file] of record.files.entries()) {
+      const current = await this.read(file.path);
+      const actual = current ? hash(current) : null;
+      const expected = direction === 'after' ? file.beforeHash : file.afterHash;
+      const desired = direction === 'after' ? file.afterHash : file.beforeHash;
+      if (actual === desired) continue;
+      if (actual !== expected) {
+        if (direction === 'before') continue; // Preserve the author's third version.
+        throw new AppError('CONFLICT', '恢复期间检测到外部修改，请核对后重试。');
+      }
+      const bytes = desired ? await this.read(`${this.management}/历史/${record.id}/${index}.${direction}`) : null;
+      if ((bytes ? hash(bytes) : null) !== desired) throw new AppError('DAMAGED_SNAPSHOT', '恢复快照缺失或损坏，已停止写入。');
+      changes.push({ file, expected, bytes });
+    }
+    for (const { file, expected, bytes } of changes) {
+      const target = await this.resolve(file.path);
+      const current = await bytesOrNull(target);
+      if ((current ? hash(current) : null) !== expected) throw new AppError('CONFLICT', '恢复期间文件已变更，已保留新版本。');
+      if (bytes) await durableWrite(target, bytes);
+      else await fs.unlink(target);
+    }
+  }
   async recover(apply = true) {
     const pending = (await this.history()).filter(r => ['prepared', 'writing', 'recovery_needed'].includes(r.status));
     const conflicts = [];
@@ -141,13 +191,8 @@ export class FileStore {
       for (const e of record.files) { const b = await this.read(e.path); actual.push(b ? hash(b) : null); }
       const divergent = record.files.some((e, i) => ![e.beforeHash, e.afterHash].includes(actual[i]));
       if (divergent || !apply) { conflicts.push({ ...record, divergent }); continue; }
-      for (let i = 0; i < record.files.length; i++) {
-        const e = record.files[i]; if (actual[i] === e.afterHash) continue;
-        const target = await this.resolve(e.path);
-        if (e.afterHash === null) await fs.unlink(target).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        else { const snapshot = await fs.readFile(await this.resolve(`${this.management}/历史/${record.id}/${i}.after`)); if (hash(snapshot) !== e.afterHash) throw new AppError('DAMAGED_SNAPSHOT', '待恢复快照损坏，已停止写入'); await durableWrite(target, snapshot); }
-        e.applied = true;
-      }
+      await this.replayChanges(record, 'after');
+      for (const file of record.files) file.applied = true;
       record.status = 'committed'; record.recovered_at = stamp();
       await atomicJson(await this.resolve(`${this.management}/历史/${record.id}/commit.json`), record);
     }
@@ -168,13 +213,7 @@ export class FileStore {
   async abandonRecovery(id) {
     const record = (await this.history()).find(r => r.id === id && ['prepared', 'writing', 'recovery_needed'].includes(r.status));
     if (!record) throw new AppError('RESTORE', '没有找到未完成批次');
-    for (let i = 0; i < record.files.length; i++) {
-      const e = record.files[i], current = await this.read(e.path), actual = current ? hash(current) : null;
-      if (actual !== e.afterHash || actual === e.beforeHash) continue;
-      const target = await this.resolve(e.path);
-      if (e.beforeHash) await durableWrite(target, await fs.readFile(await this.resolve(`${this.management}/历史/${id}/${i}.before`)));
-      else await fs.unlink(target).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    }
+    await this.replayChanges(record, 'before');
     record.status = 'abandoned_external_retained'; record.resolved_at = stamp();
     await atomicJson(await this.resolve(`${this.management}/历史/${id}/commit.json`), record);
     return record;

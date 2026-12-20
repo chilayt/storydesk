@@ -1,5 +1,7 @@
 const dateCue = /(?:[〇零一二三四五六七八九十正冬腊\d]{1,3}月[初廿卅〇零一二三四五六七八九十\d]{1,4}(?:日|(?=[，。；、\s]|$))|翌日|次日)/u;
 const routeCue = /(?:启程|动身|出发|抵达|赶到|上岸|登船|[一二两三四五六七八九十百千几数\d]{1,5}(?:余|多)?[里程])/u;
+import {sceneKnowledge} from './scene-knowledge.mjs';
+import {earlierPassages} from './narrative-audit.mjs';
 const continuityFields = new Set(['identity', 'location', 'relationship', 'status', 'condition', 'knowledge']);
 const sourceLine = (text, start) => text.slice(0, start).split('\n').length;
 
@@ -105,6 +107,15 @@ export async function reviewEvidence(workspace, doc, window, spans, cues, contex
   }
   for (const cue of cues.filter(cue => cue.kind === 'heading' && cue.start > window[0].start && cue.end < window.at(-1).end).slice(0, 4)) {
     add(doc, doc.text, cue.start, cue.end, 'draft', '本章小节线索');
+  }
+  // Query this actual excerpt independently of the drafting prompt and its event shortlist.
+  const focus=window.map(s=>s.text).join('\n');
+  for(const row of await earlierPassages(workspace,doc.chapter,focus,context.readPinned,doc.id))
+    add(row.doc,row.doc.text,row.start,row.end,'prior','前章相关原文，逐人核实知情途径');
+  for(const row of await sceneKnowledge(workspace,doc.chapter,focus,context.readPinned)){
+    const source=workspace.documents.find(d=>d.id===row.documentId);
+    if(source&&source.text.slice(row.start,row.end)===row.quote)
+      add(source,source.text,row.start,row.end,'prior',row.person+' · 第'+row.chapter+'章信息来源待核');
   }
   await addContinuityEvidence(add, workspace, doc, context);
   return { byId, segments, evidence };

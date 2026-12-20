@@ -33,6 +33,15 @@ export function CreativeTasks({ tasks, task, disabled, onOpen, onCreate, onSave,
         <input id="creative-task-title" maxLength={100} value={title} onChange={e => setTitle(e.target.value)}/>
         <label htmlFor="creative-current-goal">任务目标</label><textarea id="creative-current-goal" value={taskGoal} maxLength={2500} rows={2} onChange={e => setTaskGoal(e.target.value)}/>
         <label htmlFor="creative-task-notes">未决问题与备注</label><textarea id="creative-task-notes" value={notes} maxLength={4000} rows={3} onChange={e => setNotes(e.target.value)}/>
+        {task.planningProgress && <details>
+          <summary>最近定案 · {task.planningProgress.title}</summary>
+          <p>{task.planningProgress.text}</p>
+          <blockquote>{task.planningProgress.evidence.quote}</blockquote>
+          {task.planningProgress.pending.length > 0 && <><h4>待议</h4>
+            <ul>{task.planningProgress.pending.map(line => <li key={line}>{line}</li>)}</ul></>}
+          {task.planningProgress.documents.length > 0 && <><h4>待核对资料</h4>
+            <ul>{task.planningProgress.documents.map(doc => <li key={doc.id}>《{doc.title}》 {doc.reason}</li>)}</ul></>}
+        </details>}
         <div className="studio-actions"><button disabled={disabled || saving || !title.trim()} onClick={save}>保存任务约定</button>
           <button disabled={disabled || saving} onClick={() => void onSave({ status: task.status === 'active' ? 'archived' : 'active' })}>{task.status === 'active' ? '归档此任务' : '恢复此任务'}</button></div>
       </div>}

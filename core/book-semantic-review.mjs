@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import { AppError, atomicJson, decode, hash, stamp, uid } from './io.mjs';
-import { requestStructured } from './analysis.mjs';
+import {requestHost} from './review-host.mjs';
 import { isGoBase } from './model-connections.mjs';
 import { lowReasoning, reserveUsage, settleUsage } from './manuscript-review.mjs';
 import { parseRecord } from './catalog.mjs';
@@ -204,7 +204,7 @@ function batches(items) {
 
 async function runReview(workspace, report, run, plan, pins, controller) {
   const signal = controller.signal;
-  const profile = { ...workspace.agentProfile(), maxOutputTokens: Math.min(workspace.agentProfile().maxOutputTokens || 2400, 2400) };
+  const profile = { ...workspace.agentProfile(true), maxOutputTokens: Math.min(workspace.agentProfile(true).maxOutputTokens || 2400, 2400) };
   try {
     for (const item of plan) {
       const row = run.items.find(current => current.id === item.id);
@@ -219,8 +219,8 @@ async function runReview(workspace, report, run, plan, pins, controller) {
     }
     let key, configurationError;
     try {
-      if (!profile.enabled || !profile.model || !profile.baseUrl) throw new AppError('AI_CONFIG', '作品后台模型未启用。');
-      key = await workspace.getKey(profile);
+      if (!profile.enabled || !profile.model || (profile.provider!=='codex' && !profile.baseUrl)) throw new AppError('AI_CONFIG', '作品主模型未启用。');
+      key = profile.provider==='codex'?'':await workspace.getKey(profile);
       if (isGoBase(profile.baseUrl) && !key) throw new AppError('AI_CONFIG', '此作品尚未保存 OpenCode Go 密钥。');
     } catch (error) { configurationError = error.message; }
     for (const batch of batches(run.items.filter(row => row.status === 'ready' && plan.some(item => item.id === row.id)))) {
@@ -236,7 +236,7 @@ async function runReview(workspace, report, run, plan, pins, controller) {
       const estimate = (content.length + system.length) * 2 + profile.maxOutputTokens;
       let ledger, result, failure;
       try {
-        result = await requestStructured(profile, key, messages, { signal, maxAttempts: 1, ...(workspace.fetcher ? { fetcher: workspace.fetcher } : {}),
+        result = await requestHost(workspace,profile, key, messages, { signal, maxAttempts: 1, ...(workspace.fetcher ? { fetcher: workspace.fetcher } : {}),
           ...(lowReasoning(profile) ? { reasoningEffort: 'low' } : {}), beforeRequest: async () => {
             ledger = await reserveUsage(workspace, run, profile, estimate);
             for (const item of batch) Object.assign(item, { attempted: true, status: 'running', model: profile.model, sentAt: stamp() });
@@ -285,7 +285,9 @@ export const bookSemanticReviewMethods = {
     }
     const archived = runId ? await readRun(this, archivedFile(runId), { reportId, runId }) : null;
     if (archived) return presentRun(this, archived, false);
-    const run = await readRun(this, fileFor(reportId), { reportId });
+    const prior = running.get(this);
+    let run = await readRun(this, fileFor(reportId), { reportId });
+    if (prior && prior !== running.get(this)) run = await readRun(this, fileFor(reportId), { reportId });
     if (!run || runId && run.id !== runId) return null;
     return presentRun(this, run, running.get(this)?.runId === run.id);
   },

@@ -64,7 +64,7 @@ function searchResults(result, query, focusTerm) {
   return [...sources.values()];
 }
 
-export async function searchResearchWeb(value, fetcher = fetch, focusTerm) {
+export async function searchResearchWeb(value, fetcher = fetch, focusTerm, cancellation) {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > 220 || /[\u0000-\u001f]/u.test(value.trim())) {
     throw new AppError('VALIDATION', '请填写 1–220 个字符的搜索词。');
   }
@@ -77,7 +77,9 @@ export async function searchResearchWeb(value, fetcher = fetch, focusTerm) {
   } } });
   let response, raw;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const signal = AbortSignal.timeout(14000);
+    cancellation?.throwIfAborted();
+    const timeout = AbortSignal.timeout(14000);
+    const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
     try {
       response = await fetcher(RESEARCH_MCP_URL, { method: 'POST', headers: {
         accept: 'application/json, text/event-stream', 'content-type': 'application/json',
@@ -89,6 +91,7 @@ export async function searchResearchWeb(value, fetcher = fetch, focusTerm) {
       raw = await response.text();
       break;
     } catch {
+      cancellation?.throwIfAborted();
       if (attempt === 0) continue;
       throw signal.aborted ? new AppError('RESEARCH_TIMEOUT', '搜索服务响应超时，可重试查证。')
         : new AppError('RESEARCH_NETWORK', '未能连接搜索服务，请检查网络后重试。');
@@ -107,11 +110,11 @@ export async function searchResearchWeb(value, fetcher = fetch, focusTerm) {
   return { query, results: searchResults(packet.result, query, focusTerm) };
 }
 
-export async function searchForWork(workspace, query, focusTerm) {
+export async function searchForWork(workspace, query, focusTerm, signal) {
   if (searching.has(workspace)) throw new AppError('BUSY', '正在搜索，请稍候。');
   searching.add(workspace);
   try {
-    const response = await searchResearchWeb(query, workspace.fetcher, focusTerm);
+    const response = await searchResearchWeb(query, workspace.fetcher, focusTerm, signal);
     const results = workResults.get(workspace) || new Map();
     for (const row of response.results) results.set(row.id, row);
     while (results.size > 48) results.delete(results.keys().next().value);

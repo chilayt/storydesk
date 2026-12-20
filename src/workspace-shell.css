@@ -11,6 +11,7 @@
 .studio-shell .breadcrumb > button { flex-shrink: 0; }
 .studio-shell .topbar { min-height: 61px; height: auto; padding-top: 8px; padding-bottom: 8px; flex-wrap: wrap; }
 .studio-shell .workspace-return { color: var(--studio-accent); }
+.studio-shell .settings-back { margin-bottom: 12px; color: var(--studio-accent); }
 .studio-shell.workspace-page-characters .horizon-select, .studio-shell.management-mode .horizon-select { display: block; max-width: 145px; }
 .studio-shell .workspace-body { overflow: hidden; }
 .studio-shell .persistent-workspace { height: 100%; min-height: 0; }
@@ -126,6 +127,10 @@
 .studio-shell .reader-popover .reader-people button { color: var(--studio-ink); background: var(--studio-ground); }
 .reader-source-path { color: var(--studio-muted); font-size: .8125rem; }
 .archive-tabs { align-items: center; }
+.cloud-inbox select { display: block; max-width: 100%; margin: 6px 0 18px; }
+.cloud-inbox .full-report { font-family: inherit; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 42vh; }
+.cloud-inbox > .actions { margin-bottom: 14px; }
+.cloud-inbox details { margin-top: 12px; }
 .archive-record-selector { margin-inline-start: auto; }
 .archive-record-selector select { width: auto; }
 .workspace-tool .reading-scroll { min-height: 0; overflow: auto; background: var(--studio-ground); padding: 14px; }

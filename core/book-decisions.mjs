@@ -70,6 +70,7 @@ export function bookDecisionView(workspace) {
     documents: row.documents.flatMap(id => workspace.documents.filter(doc => doc.id === id).map(doc => ({ id: doc.id, title: doc.title }))),
     dependsOn: row.dependencies.map(link => ({ id: link.id, title: byId.get(link.id)?.title })),
     review: [...outdated(row)].map(id => ({ id, title: byId.get(id).title, text: byId.get(id).text })),
+    ...(row.evidence ? { evidence: row.evidence } : {}),
     ...(row.previous ? { previous: row.previous } : {}),
   }));
 }
@@ -104,7 +105,9 @@ export function updateBookDecision(project, proposal, input) {
     version: previous ? (previous.version ?? previous.revision) + 1 : 1,
     dependencies: dependencies.map(id => ({ id, revision: byId.get(id).revision })), documents: proposal.documents,
     quote: proposal.quote, updated_at: stamp(),
-    ...(changed ? { previous: { text: previous.text, status: previous.status, revision: previous.revision } } :
+    ...(input.evidence ? { evidence: input.evidence } : !changed && previous?.evidence ? { evidence: previous.evidence } : {}),
+    ...(changed ? { previous: { text: previous.text, status: previous.status, revision: previous.revision,
+      ...(previous.evidence ? { evidence: previous.evidence } : {}) } } :
       previous?.previous ? { previous: previous.previous } : {}),
   };
   if (previous) rows[rows.indexOf(previous)] = row;

@@ -7,6 +7,7 @@ import { SourceSnapshot } from './ReviewRecords';
 
 const names = { event: '事件', hook: '伏笔', withdraw_event: '旧版事件待撤回' };
 const stages = { introduced: '已埋设', progressing: '推进中', paid_off: '已回收' };
+const channels:Record<string,string>={world:'已发生',report:'转述，未证实内容',inference:'推测',bluff:'诈问或试探',belief:'人物相信',plan:'计划',reader:'读者知情',unknown:'来源待核'};
 
 export function PlotReview({ ctx, initialChapter }: { ctx: AppContext; initialChapter?: string }) {
   const jobs = ctx.work.jobs.filter(job => job.mode === 'prose');
@@ -44,6 +45,7 @@ export function PlotReview({ ctx, initialChapter }: { ctx: AppContext; initialCh
       <div><Badge>{proposal.operation === 'withdraw' ? '撤回旧资料' : fact.field === 'relationship' ? '关系' : '人物资料'}</Badge>
         <strong>{person} · {fieldLabels[fact.field] || fact.field}</strong></div>
       <p>{humanValue(fact, ctx.work.characters)}</p>
+      {(fact.channel||fact.topic||fact.via)&&<small>{[fact.topic,fact.layer==='plan'?'计划':fact.layer==='belief'&&fact.channel==='world'?'人物认知':channels[fact.channel||''],fact.via].filter(Boolean).join(' · ')}</small>}
       {proposal.status === 'pending' ? <button disabled={pendingPrerequisite(proposal.eventId)} onClick={() => setFactReview(proposal)}>核对{fact.field === 'relationship' ? '关系' : '人物资料'}</button>
         : ['accepted', 'rejected'].includes(proposal.status) && currentJobs.some(job => job.id === proposal.jobId) &&
           !!ctx.work.events.find(event => event.id === proposal.eventId && !event.withdrawn)
@@ -63,7 +65,7 @@ export function PlotReview({ ctx, initialChapter }: { ctx: AppContext; initialCh
           onClick={() => ctx.navigate({ page: 'cowriting', newChapterNumber: doc.chapter! + 1 })}>创作下一章</button>}
       </div>
     </div>
-    {!showHistory && currentJobs.some(job => ['queued', 'running', 'applying', 'waiting_config', 'failed', 'interrupted', 'cancelled', 'stale'].includes(job.status)) &&
+    {!showHistory && currentJobs.some(job => ['paused', 'queued', 'running', 'applying', 'waiting_config', 'failed', 'interrupted', 'cancelled', 'stale'].includes(job.status)) &&
       <div className="notice" role="status">{currentJobs.map(job => statusLabels[job.status] || job.status).join(' · ')}
         {' '} <button onClick={() => ctx.navigate({ page: 'updates', tab: 'jobs' })}>查看分析任务</button>
       </div>}
@@ -89,6 +91,7 @@ function ChapterReviewDialog({ ctx, doc, item, onClose }: { ctx: AppContext; doc
   const [time, setTime] = useState(item.event?.story_time || '');
   const [layer, setLayer] = useState(item.event?.editorial_layer || 'occurred');
   const [stage, setStage] = useState(item.hookStatus || 'introduced');
+  const [questions,setQuestions]=useState(item.questions||[]);
   const hooks = ctx.work.records.filter(row => row.kind === 'hook' && !(row as any).damaged);
   const [hookId, setHookId] = useState(hooks.some(h => h.id === item.hookId) ? item.hookId! : '');
   const hook = hooks.find(h => h.id === hookId);
@@ -100,7 +103,7 @@ function ChapterReviewDialog({ ctx, doc, item, onClose }: { ctx: AppContext; doc
   async function submit(accept: boolean) {
     setBusy(true);
     const result = await ctx.act(() => ctx.call('decideChapterReview', { id: item.id, expectedRevision: item.revision,
-      accept, title, summary, storyTime: time, layer, hookId, hookRevision: hook?.revision, hookStatus: stage,
+      accept, title, summary, storyTime: time, layer, hookId, hookRevision: hook?.revision, hookStatus: stage,questions,
       evidenceQuote: evidenceMissing ? evidence : undefined }), accept ? '作者裁定已写回本地资料' : '已保留原资料');
     setBusy(false);
     if (result) onClose();
@@ -120,6 +123,17 @@ function ChapterReviewDialog({ ctx, doc, item, onClose }: { ctx: AppContext; doc
             <option key={value} value={value}>{text}</option>)}</select></label>
         </div>}
         {hook && <div className="notice">现有伏笔为「{hook.title}」 · {stages[hook.status as keyof typeof stages] || hook.status}<p>{hook.body.slice(-350)}</p></div>}
+        {item.kind==='hook'&&<section>
+          <p>各项疑问分别核对，未更新的项保留原状态。整组状态按子项汇总。</p>
+          {questions.map((q,i)=><div className="form-grid" key={i}>
+            <label>疑问<input value={q.question} readOnly={!!q.id} onChange={e=>setQuestions(questions.map((r,j)=>j===i?{...r,question:e.target.value}:r))}/></label>
+            <label>进度<select value={q.status} onChange={e=>setQuestions(questions.map((r,j)=>j===i?{...r,status:e.target.value}:r))}>{Object.entries(stages).map(([k,v])=><option value={k} key={k}>{v}</option>)}</select></label>
+            <label>本章连续原句<textarea value={q.quote} onChange={e=>setQuestions(questions.map((r,j)=>j===i?{...r,quote:e.target.value}:r))}/></label>
+            <label>实际变化<textarea value={q.summary} onChange={e=>setQuestions(questions.map((r,j)=>j===i?{...r,summary:e.target.value}:r))}/></label>
+            <button type="button" onClick={()=>setQuestions(questions.filter((_,j)=>j!==i))}>本次不更新此项</button>
+          </div>)}
+          <button type="button" disabled={questions.length>=16} onClick={()=>setQuestions([...questions,{question:'',status:'introduced',quote:'',summary:''}])}>补充一项疑问</button>
+        </section>}
         <label>{item.kind === 'hook' ? '伏笔标题' : '事件标题'}<input readOnly={!!hook} value={hook?.title || title} onChange={e => setTitle(e.target.value)} maxLength={120}/></label>
         <label>{item.kind === 'hook' ? '本章的伏笔变化' : '事件摘要'}<textarea value={summary} onChange={e => setSummary(e.target.value)} rows={5} maxLength={1500}/></label>
         {evidenceMissing ? <label>从确认稿补选连续原句<textarea value={evidence} onChange={e => setEvidence(e.target.value)} rows={4} maxLength={3000}/></label>

@@ -35,7 +35,7 @@ test('客户端要求与认证失败、余额不足、区域限制分别分类',
 });
 test('工作台发送真实自身标识，不再添加伪装工作目录；同一会话沿用显式session',async()=>{
   let body,headers;await requestStructured({...profile,model:'opencode-zen-free/a-free',baseUrl:'https://opencode.ai/zen/v1',sessionId:'real-conversation'},'',messages,{fetcher:async(_u,req)=>{body=JSON.parse(req.body);headers=req.headers;return json({choices:[{message:{content:'{"events":[]}'}}]});}});
-  assert.ok(headers['User-Agent'].startsWith('YaochuanStoryDesk/'));assert.equal(headers['x-opencode-session'],'real-conversation');assert.deepEqual(body.messages,messages);
+  assert.ok(headers['User-Agent'].startsWith('StoryDesk/'));assert.equal(headers['x-opencode-session'],'real-conversation');assert.deepEqual(body.messages,messages);
 });
 test('模型列表无价格或空价格不能标为免费，免费价格也不代表生成权限',async()=>{
   const r=await listModels(profile,'',async()=>json({data:[{id:'unknown'},{id:'null-cost',cost:{input:null,output:null}},{id:'free',cost:{text:{input:{price:0},output:{price:0}}}},{id:'paid',cost:{input:0.15,output:0.5}}]}));assert.deepEqual(r.free,['free']);assert.equal(r.models.length,4);

@@ -1,14 +1,16 @@
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, protocol, net, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, protocol, net, shell, nativeImage, clipboard } = require('electron');
 const { Worker } = require('node:worker_threads');
 const { localModels, localStatus, localStart, localStop } = require('./local-models.cjs');
 const { resolveSpeechRuntime, findSpeechRuntime, transcribeSpeech } = require('./local-speech.cjs');
-const { ensureMemlayer, closeMemlayer, bundledRuntime } = require('./memlayer-runtime.cjs');
+const { ensureMemlayer, closeMemlayer } = require('./memlayer-runtime.cjs');
+const { createOpenCodeAccount, sharedProfilePatch } = require('./opencode-account.cjs');
+const { openNeonReview, testNeonLaunch } = require('./antigravity-acp.cjs');
 const { renderSvgPreview } = require('./svg-preview.cjs');
+
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
-const { createServer } = require('node:net');
 const { pathToFileURL } = require('node:url');
+const { createHash } = require('node:crypto');
 const windowAppearance = require('../core/window-appearance.json');
 const nativeCaption = process.platform === 'win32';
 const captionHeight = 32;
@@ -16,10 +18,10 @@ const captionOptions = palette => ({ color: palette.caption, symbolColor: palett
 
 const root = path.resolve(__dirname, '..');
 const resources = app.isPackaged ? process.resourcesPath : null;
-let bundled = bundledRuntime(resources, root);
-process.env.STORYDESK_BUNDLED_PYTHON = bundled.python;
+process.env.STORYDESK_BUNDLED_PYTHON=path.join(resources || path.join(root,'.build-runtime'),'python','python.exe');
 if (process.env.NOVEL_TEST_MODE) app.disableHardwareAcceleration();
 if (process.env.NOVEL_USER_DATA) app.setPath('userData', process.env.NOVEL_USER_DATA);
+// Preserve the installed works, model keys, and memory when the product name changes.
 else if (!app.isPackaged) app.setPath('userData', path.join(root, '.runtime'));
 else app.setPath('userData', path.join(app.getPath('appData'), '创作协作台开源版'));
 if (!app.requestSingleInstanceLock()) {
@@ -32,7 +34,59 @@ protocol.registerSchemesAsPrivileged([
 ]);
 const {publishRenderer}=require('./renderer-events.cjs');
 let window, worker, nextId = 0, activeWork = null, quitting = false;
-let focusRequested = false;
+let focusRequested=false, openWindow;
+const neonReviewInternals = new Set(['beginNeonReview', 'finishNeonReview']);
+let neonReviewJob;
+function stopNeonReview(job = neonReviewJob) {
+  if (!job) return;
+  job.cancelled = true;
+  job.session?.close();
+  return job.session ? job.done : undefined;
+}
+async function runNeonReview(job) {
+  const { workId, target } = job;
+  const emit = update => publishRenderer(window, { type: 'neon-review-progress', workId, ...target, ...update });
+  let ticket, text = '', status = 'failed', error;
+  try {
+    const session = await openNeonReview(update => {
+      if (job.cancelled) return;
+      if (typeof update.replaceText === 'string') { text = update.replaceText; emit({ preview: text }); }
+      else if (update.text) { text += update.text; emit({ chunk: update.text }); }
+    }, testNeonLaunch());
+    job.session = session;
+    if (job.cancelled || workId !== activeWork) return;
+    ticket = await rpc('beginNeonReview', target, workId);
+    if (!job.cancelled) {
+      emit({ stage: 'sent' });
+      const response = await session.prompt(ticket.text);
+      if (response.stopReason === 'cancelled') status = 'cancelled';
+      else if (response.error) error = response.error;
+      else if (response.stopReason === 'end_turn' && text.trim()) status = 'completed';
+      else error = text.trim() ? 'Neon 未完成复审，已保留收到的回复。' : 'Neon 本轮未返回可用的复审文字。';
+    }
+  } catch (failure) {
+    if (!ticket && !job.cancelled) throw failure;
+    error = failure.message;
+  } finally {
+    job.session?.close();
+    if (ticket) {
+      if (job.cancelled) { status = 'cancelled'; error = undefined; }
+      await rpc('finishNeonReview', { ...target, runId: ticket.runId, status, text, error }, workId);
+      emit({ stage: 'finished' });
+    }
+  }
+}
+async function sendNeonReview(args, workId) {
+  if (!workId || workId !== activeWork) throw new Error('作品已切换，请在当前对话重新打开复审资料。');
+  if (neonReviewJob && (!neonReviewJob.cancelled || neonReviewJob.session)) throw new Error('已有一份 Neon 复审在进行。');
+  const { documentId, sceneId, taskId, messageId } = args;
+  const job = { workId, target: { documentId, sceneId, taskId, messageId }, cancelled: false };
+  neonReviewJob = job;
+  job.done = runNeonReview(job);
+  try { await job.done; }
+  finally { if (neonReviewJob === job) neonReviewJob = null; }
+  return true;
+}
 function focusMainWindow() {
   if (!window || window.isDestroyed()) { focusRequested = true; return; }
   focusRequested = false;
@@ -40,7 +94,11 @@ function focusMainWindow() {
   if (!process.env.NOVEL_TEST_MODE) window.show();
   window.focus();
 }
-app.on('second-instance', focusMainWindow);
+app.on('second-instance', (_event, argv) => {
+
+  if (openWindow) void openWindow().then(focusMainWindow).catch(() => {});
+  else focusMainWindow();
+});
 const pending = new Map(); let registry = { works: [], lastRoot: null }; let notifyTimer;
 const networkControllers = new Map();
 let localModelChanging = false;
@@ -54,8 +112,11 @@ async function changeLocalModel(workId, operation) {
   finally { localModelChanging = false; }
 }
 let recognizingSpeech = false;
-let memorySettings, modelStateFile, approvedModelBase = '';
-const startMemory = settings => ensureMemlayer(settings, app.getPath('userData'), bundled).catch(() => {});
+async function startMemory() {
+  const bundled=resources||root;
+  const baseUrl = await ensureMemlayer(app.getPath('userData'), bundled).catch(() => null);
+  if (!quitting) worker.postMessage({ type: 'memlayerRuntime', baseUrl });
+}
 async function flushRenderer() {
   if (!window || window.isDestroyed()) return { ok: true };
   return new Promise(resolve => {
@@ -74,10 +135,32 @@ async function allowCloseAfterFlush() {
 const statePath = name => path.join(app.getPath('userData'), name);
 async function writeJson(file, data) { await fs.mkdir(path.dirname(file), { recursive: true }); const tmp = `${file}.tmp`; await fs.writeFile(tmp, JSON.stringify(data, null, 2)); await fs.rename(tmp, file); }
 async function readJson(file, fallback) { try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return fallback; throw e; } }
+async function readStateJson(file, fallback, label, valid) {
+  try {
+    const value = await readJson(file, fallback);
+    if (!valid(value)) throw new Error('状态数据结构不符');
+    return value;
+  }
+  catch (cause) {
+    const error = new Error(`${label}损坏，无法读取：${file}`);
+    error.code = 'STATE_CORRUPT'; error.stateFile = file; error.stateLabel = label; error.cause = cause;
+    throw error;
+  }
+}
 function rpc(method, args = {}, expectedWorkId = null) {
   return new Promise((resolve, reject) => { const id = ++nextId; pending.set(id, { resolve, reject }); worker.postMessage({ id, method, args, expectedWorkId }); });
 }
+let goAccount, openAIAccount;
+let workOpening = Promise.resolve();
+let modelStateFile, approvedModelBase='', approvedCloud=new Set(), approvedCodex='';
 const digest = value => createHash('sha256').update(value).digest('hex');
+const connectionFile=(root,id)=>statePath('model-connection-'+digest(root.toLowerCase()+'\0'+id)+'.json');
+async function saveGrants(file,base,cloud,codex){
+  if(!file||file!==modelStateFile)throw new Error('作品已切换，请重新选择。');
+  await writeJson(file,{base,cloud:[...cloud],codex});
+  if(file!==modelStateFile)throw new Error('作品已切换，请重新选择。');
+  approvedModelBase=base;approvedCloud=cloud;approvedCodex=codex;
+}
 function modelKeyPath(base) { return statePath('model-key-' + digest(modelStateFile + '\0' + base) + '.encrypted'); }
 async function getKey(workId = activeWork, base = approvedModelBase) {
   if (!modelStateFile || workId !== activeWork || !base || base !== approvedModelBase) return '';
@@ -95,45 +178,50 @@ async function setKey(key) {
   const bytes = safeStorage.encryptString(key);
   await fs.writeFile(file, bytes);
 }
+function chooseWorkRoot(workRoot) {
+  const pending = workOpening.then(() => openWork(workRoot));
+  workOpening = pending.catch(() => {});
+  return pending;
+}
 // ── 本地 llama.cpp 一键启停 ──────────────────────────────────────────
 // 每个 start-*.bat 用的端口可能不同（实测 8090/8091/8092/8093），
 // 所以端口一律从 bat 里的 --port 解析，找不到才用默认 8090。
 async function openWork(workRoot) {
   const resolved = await fs.realpath(workRoot);
   if (activeWork) await rpc('checkModelIdle', {}, activeWork);
+  await stopNeonReview()?.catch(() => {});
   const { models } = await localModels().catch(() => ({ models: [] }));
-  let summary = await rpc('init', { root: resolved, localPresets: models });
+  let summary;
+  try { summary = await rpc('init', { root: resolved, localPresets: models }); }
+  catch(error){activeWork=null;throw error;}
   activeWork = summary.id;
-  if (!summary.settings.memlayer && !process.env.NOVEL_TEST_MODE) {
-    const memlayer = { enabled: true, baseUrl: 'http://127.0.0.1:' + bundled.port, sharedProject: '' };
-    summary = await rpc('updateSettings', { memlayer }, activeWork);
+  approvedCloud=new Set();approvedModelBase='';approvedCodex='';
+  modelStateFile = connectionFile(resolved,summary.id);
+  const state=await readJson(modelStateFile,{});
+  approvedModelBase=state.base||'';
+  approvedCloud=new Set(Array.isArray(state.cloud)?state.cloud:[]);
+  if(!summary.settings.disabledModelProviders?.includes('codex')&&state.codex===summary.settings.writingModel)
+    approvedCodex=state.codex||'';
+  for(const [provider,account] of [['go',goAccount],['openai',openAIAccount]]){
+    // Only pre-migration records lack the explicit cloud grant list.
+    if(state.cloud===undefined&&approvedModelBase===account.baseUrl)approvedCloud.add(provider);
+    if(summary.settings.disabledModelProviders?.includes(provider))approvedCloud.delete(provider);
+    if(!approvedCloud.has(provider)){
+      if(approvedModelBase===account.baseUrl)approvedModelBase='';
+      continue;
+    }
+    try{
+      const catalogue=await account.sharedCatalogue({},[]);
+      const patch=sharedProfilePatch(summary.settings,provider,account.baseUrl,catalogue);
+      if(patch)summary=await rpc('updateSettings',patch,activeWork);
+    }catch{publishRenderer(window,{type:'warning',message:'共享模型目录读取失败，请检查模型连接。'});}
   }
-  modelStateFile = statePath('model-connection-' + digest(resolved.toLowerCase() + '\0' + summary.id) + '.json');
-  approvedModelBase = (await readJson(modelStateFile, {})).base || '';
-  memorySettings = summary.settings.memlayer;
-  void startMemory(memorySettings);
+  void startMemory();
   registry.works = [...registry.works.filter(w => w.root.toLowerCase() !== resolved.toLowerCase()), { id: summary.id, name: summary.name, root: resolved, opened_at: new Date().toISOString() }]; registry.lastRoot = resolved;
   await writeJson(statePath('works.json'), registry); return summary;
 }
-async function allocateLocalPort() {
-  const socket = createServer();
-  return new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.listen(0, '127.0.0.1', () => {
-      const { port } = socket.address();
-      socket.close(error => error ? reject(error) : resolve(port));
-    });
-  });
-}
 app.whenReady().then(async () => {
   await fs.mkdir(app.getPath('userData'), { recursive: true });
-  const bindingPath = statePath('bundled-memory.json');
-  const binding = await readJson(bindingPath, {});
-  if (!Number.isInteger(binding.port) || binding.port < 1024 || binding.port > 65535) {
-    binding.port = await allocateLocalPort();
-    await writeJson(bindingPath, binding);
-  }
-  bundled = bundledRuntime(resources, root, binding.port);
   protocol.handle('storydesk', request => {
     const pathname = decodeURIComponent(new URL(request.url).pathname);
     const file = path.resolve(root, 'dist', `.${pathname === '/' ? '/index.html' : pathname}`);
@@ -159,45 +247,144 @@ app.whenReady().then(async () => {
       } });
     } catch { return new Response(null, { status: 404 }); }
   });
-  registry = await readJson(statePath('works.json'), registry);
-  let { theme: currentTheme } = await readJson(statePath('appearance.json'), { theme: 'light' });
+  registry = await readStateJson(statePath('works.json'), registry, '作品登记 works.json', value =>
+    Array.isArray(value?.works) && value.works.every(work => typeof work?.id === 'string' && typeof work.root === 'string') &&
+    (value.lastRoot == null || typeof value.lastRoot === 'string'));
+  let { theme: currentTheme } = await readStateJson(statePath('appearance.json'), { theme: 'light' }, '外观设置 appearance.json',
+    value => value !== null && typeof value === 'object' && !Array.isArray(value));
   if (!Object.hasOwn(windowAppearance, currentTheme)) currentTheme = 'light';
   let appearanceSave = Promise.resolve();
-  const startupPalette = windowAppearance[currentTheme];
-  const { MODEL_REQUEST_BODY_LIMIT, permitsModelRequest, isLocalModelUrl, connectionBase } = await import('../core/model-connections.mjs');
+  const {GO_BASE,GO_CATALOG,OPENAI_BASE,MODEL_REQUEST_BODY_LIMIT,isGoBase,isOpenAIBase,isLocalModelUrl,connectionBase,permitsModelRequest}=await import('../core/model-connections.mjs');
+  goAccount = createOpenCodeAccount({ safeStorage, statePath, readJson, writeJson, isGoBase, baseUrl: GO_BASE });
+  openAIAccount = createOpenCodeAccount({ safeStorage, statePath, readJson, writeJson, fileName: 'openai-api.json',
+    provider:'openai',baseUrl:OPENAI_BASE,isGoBase:isOpenAIBase });
+  const accountFor = provider => {
+    if (provider === 'openai') return openAIAccount;
+    if (provider === undefined || provider === 'go') return goAccount;
+    throw new Error('模型服务商无效。');
+  };
   const { RESEARCH_MCP_URL, publicSourceUrl } = await import('../core/research-search.mjs');
-  worker = new Worker(path.join(__dirname, 'worker.mjs'));
+  const { measureStoryDeskLayoutScript } = await import('../core/storydesk-interface.mjs');
+  worker = new Worker(path.join(__dirname, 'worker.mjs'), { workerData: { userData: app.getPath('userData') } });
   worker.on('message', async message => {
-    if (message.type === 'renderMaterialSvg') {
-      const reply = { type: 'renderMaterialSvgResult', id: message.id };
+    if(message.type==='checkCodexGrant'){
+      const ok=!!activeWork&&message.workId===activeWork&&message.root&&
+        modelStateFile===connectionFile(message.root,message.workId)&&
+        !!approvedCodex&&approvedCodex==='codex:'+message.modelId;
+      worker.postMessage({type:'checkCodexGrantResult',id:message.id,...(ok?{}:{
+        code:'AI_CONFIG',error:'本机尚未授权这本作品使用该 Codex 模型。请在主模型菜单中明确选择后重试。'})});
+      return;
+    }
+    if (message.type === 'flushAuthorEdits') {
+      const reply = { type: 'flushAuthorEditsResult', id: message.id };
       try {
-        if (!activeWork || message.workId !== activeWork) throw new Error('作品已切换。');
-        await renderSvgPreview(message.bytes, true);
-        if (message.workId !== activeWork) throw new Error('作品已切换。');
-      } catch (error) { reply.error = error.message; }
+        if (!activeWork || activeWork !== message.workId || !window || window.isDestroyed()) throw new Error();
+        const saved = await flushRenderer();
+        if (!saved.ok || activeWork !== message.workId) throw new Error();
+      } catch {
+        reply.code = 'UNSAVED_DRAFT';
+        reply.error = '未能核实编辑器里的手改，已暂停写入。';
+      }
       worker.postMessage(reply);
       return;
     }
-    if (message.type === 'networkCancel') { networkControllers.get(message.id)?.abort(); }
+    if(message.type==='transcribeRecording'){
+      const reply={type:'transcribeRecordingResult',id:message.id};
+      let occupied=false;
+      try{
+        if(!activeWork||message.workId!==activeWork||!window||window.isDestroyed())throw new Error('作品窗口已变化。');
+        if(recognizingSpeech)throw new Error('语音识别正在使用中。');
+        recognizingSpeech=occupied=true;
+        const config=await readJson(statePath('speech-runtime.json'),{});
+        const engine=await findSpeechRuntime(config.root);
+        if(!engine)throw new Error('本机未配置 SenseVoice，未转录。');
+        const audio=await require('./media-wave.cjs')(window.webContents,message.bytes);
+        if(message.workId!==activeWork)throw new Error('作品窗口已变化。');
+        reply.layout=await transcribeSpeech(audio,engine);
+        if(message.workId!==activeWork)throw new Error('作品窗口已变化。');
+      }catch(e){delete reply.layout;reply.error=e.message;}
+      finally{if(occupied)recognizingSpeech=false;}
+      worker.postMessage(reply);return;
+    }
+    if (message.type === 'readInterfaceLayout') {
+      const reply = { type: 'readInterfaceLayoutResult', id: message.id };
+      let timer;
+      try {
+        if (!window || window.isDestroyed() || !activeWork || message.workId !== activeWork) throw new Error('当前作品窗口不可用。');
+        reply.layout = await Promise.race([
+          window.webContents.executeJavaScript(measureStoryDeskLayoutScript()),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('读取窗口布局超时。')), 4000); }),
+        ]);
+        if (message.workId !== activeWork) throw new Error('作品已切换。');
+      } catch (error) {
+        reply.error = error.message;
+        delete reply.layout;
+      } finally {
+        clearTimeout(timer);
+      }
+      worker.postMessage(reply);
+      return;
+    } else if (message.type === 'renderMaterialSvg') {
+      const reply = { type: 'renderMaterialSvgResult', id: message.id };
+      try {
+        if (!activeWork || message.workId !== activeWork) throw new Error('作品已切换。');
+        reply.image = await renderSvgPreview(message.bytes, message.validate === true);
+        if (message.workId !== activeWork) throw new Error('作品已切换。');
+      } catch (error) {
+        delete reply.image;
+        reply.error = error.message;
+      }
+      worker.postMessage(reply);
+      return;
+    }
+    if (message.type === 'openPublicPage') {
+      const reply = { type: 'openPublicPageResult', id: message.id };
+      try {
+        const url = publicSourceUrl(message.url);
+        if (!url || !activeWork || message.workId !== activeWork) throw new Error('公开网页地址无效或作品已切换。');
+        await shell.openExternal(url);
+      } catch (error) { reply.error = error.message; }
+      worker.postMessage(reply);
+    } else if (message.type === 'trashExternalFile') {
+      const reply = { type: 'trashExternalFileResult', id: message.id };
+      try {
+        if (!activeWork || message.workId !== activeWork) throw new Error('作品已切换，请重新核对外部资料。');
+        const file = await fs.realpath(message.file);
+        const stat = await fs.lstat(file);
+        if (path.relative(message.file, file) || !stat.isFile() || stat.nlink !== 1 || stat.size > 25_000_000 ||
+            createHash('sha256').update(await fs.readFile(file)).digest('hex') !== message.sourceHash || message.workId !== activeWork) {
+          throw new Error('原文件已变化，未移到回收站。');
+        }
+        await shell.trashItem(file);
+      } catch (error) { reply.error = error.message; }
+      worker.postMessage(reply);
+    } else if (message.type === 'networkCancel') { networkControllers.get(message.id)?.abort(); }
     else if (message.type === 'network') {
       const controller = new AbortController(); networkControllers.set(message.id, controller);
       let headersReceived = false;
       try {
         const url = new URL(message.url);
         const research = url.href === RESEARCH_MCP_URL;
-        if (!research && (message.workId !== activeWork || !permitsModelRequest(url, message.method, approvedModelBase))) {
-          throw Object.assign(new Error('请在作品设置中保存并授权当前模型连接。'), { code: 'NET_MODEL_CONNECTION' });
+        const openai = message.method === 'GET' ? url.href === OPENAI_BASE + '/models'
+          : message.method === 'POST' && url.href === OPENAI_BASE + '/responses';
+        const localInfo=isLocalModelUrl(url)&&message.method==='GET'&&url.pathname==='/props';
+        const official=openai||url.href===GO_CATALOG&&message.method==='GET'||url.href===GO_BASE+'/chat/completions'&&message.method==='POST';
+        if(official&&message.method==='POST'&&!approvedCloud.has(openai?'openai':'go'))
+          throw Object.assign(new Error('该作品尚未在本机授权此模型连接，请先在模型设置中保存。'),{code:'NET_MODEL_CONNECTION'});
+        if(!research&&(message.workId!==activeWork||!activeWork||(!official&&!localInfo&&!permitsModelRequest(url,message.method,approvedModelBase)))){
+          throw Object.assign(new Error('请在作品设置中保存并授权当前模型连接。'),{code:'NET_MODEL_CONNECTION'});
         }
-        const isModelList = message.method === 'GET' && /\/models\/?$/.test(url.pathname);
-        const writingStream = message.streamResponse === true && !research && !isModelList;
-        if (!isModelList && (message.method !== 'POST' || typeof message.body !== 'string' ||
+        const isModelInfo = message.method === 'GET' && (/\/models\/?$/.test(url.pathname) ||
+          isLocalModelUrl(url) && url.pathname === '/props');
+        const writingStream = message.streamResponse === true && !research && !isModelInfo;
+        if (!isModelInfo && (message.method !== 'POST' || typeof message.body !== 'string' ||
             (!writingStream && message.body.length > (research ? 1500 : MODEL_REQUEST_BODY_LIMIT)))) {
           throw new Error('请求格式无效');
         }
-        const headers = research ? { accept: 'application/json, text/event-stream', 'content-type': 'application/json' } : { ...message.headers };
-        if (!research && isLocalModelUrl(url) && !url.href.startsWith(approvedModelBase + '/')) delete headers.Authorization;
+        const headers=research?{accept:'application/json, text/event-stream','content-type':'application/json'}:{...message.headers};
+        if(!research&&!official&&(!approvedModelBase||!url.href.startsWith(approvedModelBase+'/')))for(const name of Object.keys(headers))if(name.toLowerCase()==='authorization')delete headers[name];
         const response = await net.fetch(url.href, { method: message.method, headers, redirect: 'error',
-          ...(isModelList ? {} : { body: message.body }), ...(research ? { credentials: 'omit' } : {}), signal: controller.signal });
+          ...(isModelInfo ? {} : { body: message.body }), ...(research ? { credentials: 'omit' } : {}), signal: controller.signal });
         headersReceived = true;
         const responseHeaders = Object.fromEntries(['content-type','date','retry-after','x-request-id','x-ratelimit-remaining-requests','x-ratelimit-reset-requests']
           .map(name => [name, response.headers.get(name)]).filter(([, value]) => value !== null));
@@ -223,18 +410,26 @@ app.whenReady().then(async () => {
         else worker.postMessage({ type: 'networkResult', id: message.id, status: response.status, headers: responseHeaders, body: Buffer.concat(chunks).toString('utf8') });
       } catch (error) {
         const transport = String(error?.code || error?.message).match(/\b(?:ERR_[A-Z_]+|E(?:CONNRESET|CONNREFUSED|TIMEDOUT|PIPE|HOSTUNREACH|NETUNREACH))\b/u)?.[0];
-        const restricted = error.code === 'NET_MODEL_CONNECTION';
-        const reason = restricted ? error.message : headersReceived ? '接收模型响应时连接中断' : '未能连接模型服务';
+        const reason = headersReceived ? '接收模型响应时连接中断' : '未能连接模型服务';
         worker.postMessage({ type: 'networkResult', id: message.id,
           error: controller.signal.aborted ? '模型请求已取消' : reason + (transport ? `（${transport}）` : ''),
-          code: controller.signal.aborted ? 'NET_CANCELLED' : restricted ? error.code : headersReceived ? 'NET_STREAM_INTERRUPTED' : 'NET_CONNECT' });
+          code: controller.signal.aborted ? 'NET_CANCELLED' : headersReceived ? 'NET_STREAM_INTERRUPTED' : 'NET_CONNECT' });
       }
       finally { networkControllers.delete(message.id); }
     } else if (message.type === 'key') {
-      try { worker.postMessage({ type: 'keyResult', id: message.id, key: await getKey(message.workId, message.base) }); } catch (e) { worker.postMessage({ type: 'keyResult', id: message.id, error: e.message }); }
+      try {
+        if (message.workId !== activeWork) throw new Error('作品已切换，请重试。');
+        const base=connectionBase(message.base||'');
+        const legacy=await getKey(message.workId,base);
+        const account=message.provider==='go'&&isGoBase(base)||message.provider==='openai'&&isOpenAIBase(base)?accountFor(message.provider):null;
+        const key=legacy||(account?await account.getKey():'');
+        if(message.workId!==activeWork)throw new Error('作品已切换，请重试。');
+        worker.postMessage({type:'keyResult',id:message.id,key});
+      } catch (e) { worker.postMessage({ type: 'keyResult', id: message.id, error: e.message }); }
     } else if (message.type === 'event') {
       if (quitting) return;
       if (message.event?.type === 'cowriting-progress') {
+
         publishRenderer(window, message.event);
       } else {
         clearTimeout(notifyTimer); notifyTimer = setTimeout(() => publishRenderer(window,message.event), 180);
@@ -245,7 +440,10 @@ app.whenReady().then(async () => {
     }
   });
   worker.on('error', e => { for (const p of pending.values()) p.reject(e); pending.clear(); publishRenderer(window, { type: 'fatal', message: '本地数据服务中断，请重启程序。' }); });
-  window = new BrowserWindow({ width: 1480, height: 980, minWidth: 1080, minHeight: 720, backgroundColor: startupPalette.ground,
+  openWindow = async () => {
+    if (window && !window.isDestroyed()) return;
+    const startupPalette = windowAppearance[currentTheme];
+    window = new BrowserWindow({ width: 1480, height: 980, minWidth: 1080, minHeight: 720, backgroundColor: startupPalette.ground,
     ...(nativeCaption ? { titleBarStyle: 'hidden', titleBarOverlay: captionOptions(startupPalette) } : {}),
     title: '章间', show: !process.env.NOVEL_TEST_MODE, autoHideMenuBar: true, icon: path.join(root,'assets/workbench-mark.png'), webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, backgroundThrottling: false, offscreen: !!process.env.NOVEL_TEST_MODE } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -258,21 +456,52 @@ app.whenReady().then(async () => {
     permission === 'media' && trustedMediaFrame(wc, details) && details.mediaType === 'audio');
   let closeReady = false, closePending = false;
   window.on('close', event => {
+
     if (quitting || closeReady) return; event.preventDefault(); if (closePending) return; closePending = true;
     allowCloseAfterFlush().then(ok => { closePending = false; if (ok) { closeReady = true; window.close(); } });
   });
-  window.on('closed',()=>{clearTimeout(notifyTimer);window=null;});
+    window.on('closed',()=>{clearTimeout(notifyTimer);stopNeonReview()?.catch(() => {});window=null;});
+    await window.loadURL('storydesk://app/index.html');
+    window?.on('focus', () => { if (activeWork) rpc('refresh', {}, activeWork).catch(() => {}); });
+    if (focusRequested) focusMainWindow();
+
+  };
   const MAIN_METHODS = new Set(['appInfo', 'bootstrap', 'listWorks', 'chooseWork', 'openWork', 'newWork', 'newDemoWork', 'setKey', 'keyStatus', 'openSource', 'openWebSource', 'export', 'pickPython', 'localModels', 'localStart', 'localStop', 'localStatus', 'selectWritingModel', 'pickMaterial']);
-  for (const name of ['setWindowTheme', 'speechStatus', 'pickSpeechRuntime', 'transcribeSpeech', 'pickManuscript', 'importTexts', 'pickConversationImages', 'revealSource']) MAIN_METHODS.add(name);
+  for (const name of ['setWindowTheme', 'speechStatus', 'pickSpeechRuntime', 'transcribeSpeech', 'pickManuscript', 'pickWritingExtension', 'importTexts', 'pickConversationImages', 'revealSource']) MAIN_METHODS.add(name);
+  const directoryMethods = new Set(['pickExternalDirectory', 'listExternalDirectories', 'updateExternalDirectory', 'applyCowritingExternalAction']);
+  for (const name of directoryMethods) MAIN_METHODS.add(name);
+
   ipcMain.handle('storydesk:call', async (event, request) => {
     try {
       if (event.sender !== window.webContents || !event.senderFrame.url.startsWith('storydesk://app/')) throw new Error('请求来源无效');
       const { method, args = {}, workId } = request || {};
+      if (method==='setMobileDesktopTarget'||method==='mobileModelSettingsDisplayed')return {ok:true,result:false};
       if (localModelChanging && blockedDuringModelChange.has(method)) throw new Error('正在切换本机模型，请稍候。');
       if (typeof method !== 'string') throw new Error('请求格式无效');
+      if (method === 'copyText') {
+        if (typeof args.text !== 'string' || !args.text.length) throw new Error('没有可复制的文字。');
+        await clipboard.writeText(args.text);
+        return { ok: true, result: true };
+      }
+      if (neonReviewInternals.has(method)) throw new Error('请在创作对话确认发送复审资料。');
+      if (method === 'sendNeonReview') return { ok: true, result: await sendNeonReview(args, workId) };
+      if (method === 'stopNeonReview') {
+        const job = neonReviewJob;
+        if (job && job.workId === workId && job.target.taskId === args.taskId && job.target.messageId === args.messageId) stopNeonReview(job)?.catch(() => {});
+        return { ok: true, result: true };
+      }
       if (MAIN_METHODS.has(method)) {
         let result;
-        if (method === 'appInfo') result = { version: app.getVersion(), packaged: app.isPackaged, nativeCaption, captionHeight };
+        if (directoryMethods.has(method)) {
+          if (!activeWork || activeWork !== workId) throw new Error('请先选择当前作品。');
+          if (method === 'pickExternalDirectory') {
+            const selected = await dialog.showOpenDialog(window, { title: '选择要连接的外部创作资料目录', properties: ['openDirectory'] });
+            if (activeWork !== workId) throw new Error('作品已切换，请重新选择目录。');
+            result = selected.canceled ? null : await rpc('grantExternalDirectory',
+              { path: selected.filePaths[0], writable: args.writable === true }, workId);
+          } else result = await rpc(method, args, workId);
+        }
+        else if (method === 'appInfo') result = { version: app.getVersion(), packaged: app.isPackaged, nativeCaption, captionHeight };
         else if (method === 'setWindowTheme') {
           const theme = args.theme;
           if (typeof theme !== 'string' || !Object.hasOwn(windowAppearance, theme)) throw new Error('工作台外观无效');
@@ -288,19 +517,20 @@ app.whenReady().then(async () => {
         }
         else if (method === 'bootstrap') {
           const workRoot = registry.lastRoot || process.env.NOVEL_DEFAULT_WORK;
-          try { result = workRoot ? await openWork(workRoot) : { needsWork: true, works: registry.works }; }
+          try { result = activeWork ? await rpc('summary', {}, activeWork) :
+            workRoot ? await chooseWorkRoot(workRoot) : { needsWork: true, works: registry.works }; }
           catch (e) { result = { needsWork: true, error: e.message, works: registry.works }; }
         } else if (method === 'listWorks') result = registry.works;
         else if (method === 'openWork') {
-          const registered = registry.works.find(w => w.id === args.id); if (!registered) throw new Error('作品未登记，请使用选择目录'); result = await openWork(registered.root);
+          const registered = registry.works.find(w => w.id === args.id); if (!registered) throw new Error('作品未登记，请使用选择目录'); result = await chooseWorkRoot(registered.root);
         } else if (method === 'chooseWork') {
-          const picked = await dialog.showOpenDialog(window, { title: '选择作品资料根目录', properties: ['openDirectory'] }); result = picked.canceled ? null : await openWork(picked.filePaths[0]);
+          const picked = await dialog.showOpenDialog(window, { title: '选择作品资料根目录', properties: ['openDirectory'] }); result = picked.canceled ? null : await chooseWorkRoot(picked.filePaths[0]);
         } else if (method === 'newWork') {
           if (typeof args.name !== 'string' || !args.name.trim() || /[<>:"/\\|?*\r\n]/.test(args.name) || args.name.length > 100) throw new Error('作品名称无效');
           const picked = await dialog.showOpenDialog(window, { title: '选择新作品的存放位置', properties: ['openDirectory'] });
           if (!picked.canceled) {
             const target = path.join(picked.filePaths[0], args.name.trim()); await fs.mkdir(target);
-            for (const folder of ['正文', '草稿章节', '人物', '设定', '资料']) await fs.mkdir(path.join(target, folder)); result = await openWork(target);
+            for (const folder of ['正文', '草稿章节', '人物', '设定', '资料']) await fs.mkdir(path.join(target, folder)); result = await chooseWorkRoot(target);
           } else result = null;
         } else if (method === 'newDemoWork') {
           const picked = await dialog.showOpenDialog(window, { title: '选择示例作品的保存位置', properties: ['openDirectory'] });
@@ -313,11 +543,19 @@ app.whenReady().then(async () => {
               await fs.cp(path.join(example, name), path.join(target, name),
                 { recursive: true, force: false, errorOnExist: true });
             }
-            result = await openWork(target);
+            result = await chooseWorkRoot(target);
           }
-        } else if (method === 'setKey') {
-          if (workId !== activeWork || connectionBase(args.baseUrl) !== approvedModelBase) throw new Error('请先保存当前模型连接');
-          await setKey(args.key); result = { configured: !!args.key };
+        } else if(method==='setKey'){
+          if(!activeWork||workId!==activeWork)throw new Error('作品已切换，请重新打开设置。');
+          if(args.provider==='custom'||args.provider==='local'||(!args.provider&&args.baseUrl)){
+            if(!approvedModelBase||connectionBase(args.baseUrl)!==approvedModelBase)throw new Error('请先保存当前模型连接');
+            await setKey(args.key); result={configured:!!args.key,authorized:true};
+          }else{
+            const account=accountFor(args.provider);
+            if(account.baseUrl===approvedModelBase&&await getKey(workId,approvedModelBase))await setKey(args.key);
+            else await account.setKey(args.key);
+            result={configured:!!args.key};
+          }
         }
         else if (method === 'speechStatus') {
           const config = await readJson(statePath('speech-runtime.json'), {});
@@ -340,11 +578,14 @@ app.whenReady().then(async () => {
             result = await transcribeSpeech(args.audio, await findSpeechRuntime(config.root));
           } finally { recognizingSpeech = false; }
         }
-        else if (method === 'keyStatus') {
-          try {
-            const base = connectionBase(args.baseUrl) || approvedModelBase;
-            result = { configured: !!await getKey(workId, base), authorized: !!base && workId === activeWork && base === approvedModelBase };
-          } catch { result = { configured: false, authorized: false, unavailable: true }; }
+        else if(method==='keyStatus'){
+          try{
+            const account=['go','openai'].includes(args.provider)?accountFor(args.provider):null;
+            const base=account?.baseUrl||connectionBase(args.baseUrl)||approvedModelBase;
+            const authorized=!!base&&workId===activeWork&&base===approvedModelBase;
+            result={authorized:authorized||!!account&&approvedCloud.has(args.provider),configured:!!(await getKey(workId,base)||account&&await account.getKey())};
+            if(account&&result.configured)result.catalogue=await account.sharedCatalogue({},[]);
+          }catch{result={configured:false,authorized:false,unavailable:true};}
         }
         else if (method === 'openSource') {
           const p = await rpc('sourcePath', args, workId); const error = await shell.openPath(p); if (error) throw new Error(error); result = true;
@@ -377,13 +618,14 @@ app.whenReady().then(async () => {
             }
             if (workId !== activeWork) throw new Error('作品已切换，请重新选择图片');
           }
-        } else if (method === 'pickManuscript' || method === 'importTexts') {
+        } else if (['pickManuscript', 'pickWritingExtension', 'importTexts'].includes(method)) {
           const current = registry.works.find(work => work.id === activeWork && work.id === workId);
           if (!current) throw new Error('请先选择本作品');
           const importing = method === 'importTexts';
           const { textFileExtensions, readSelectedText } = await import('../core/text-import.mjs');
           const picked = await dialog.showOpenDialog(window, {
-            title: importing ? '导入 Markdown 或 TXT 到作品资料库' : '选择要核对的 Markdown 或纯文本稿件',
+            title: importing ? '导入 Markdown 或 TXT 到作品资料库' : method === 'pickWritingExtension'
+              ? '选择要添加的写作扩展' : '选择要核对的 Markdown 或纯文本稿件',
             ...(importing ? { defaultPath: current.root } : {}),
             properties: importing ? ['openFile', 'multiSelections'] : ['openFile'],
             filters: [{ name: 'Markdown 和 TXT', extensions: textFileExtensions }],
@@ -400,6 +642,7 @@ app.whenReady().then(async () => {
               result = importing ? await rpc('importSelectedTexts', { files }, workId) : files[0];
             }
           }
+
         } else if (method === 'pickMaterial') {
           const current = registry.works.find(w => w.id === activeWork);
           if (!current || current.id !== workId) throw new Error('请先选择本作品');
@@ -423,8 +666,9 @@ app.whenReady().then(async () => {
         } else if (method === 'localModels') result = await localModels();
         else if (method === 'localStart') result = await changeLocalModel(workId, () => localStart(args.key));
         else if (method === 'localStop') result = await changeLocalModel(workId, () => localStop(args.key));
-        else if (method === 'localStatus') result = await localStatus();
+        else if (method==='localStatus')result=await localStatus();
         else if (method === 'selectWritingModel') {
+          const file=modelStateFile;
           if (!activeWork || workId !== activeWork) throw new Error('作品已切换，请重新选择模型。');
           if (localModelChanging) throw new Error('正在切换本机模型，请稍候。');
           if (args.start && args.key !== 'analysis') result = await changeLocalModel(workId, async () => {
@@ -432,6 +676,9 @@ app.whenReady().then(async () => {
             return rpc('selectWritingModel', args, workId);
           });
           else result = await rpc('selectWritingModel', args, workId);
+          const codex=args.key?.startsWith('codex:')&&result.settings.writingModel===args.key?args.key:'';
+          if(approvedCodex!==codex)await saveGrants(file,approvedModelBase,approvedCloud,codex);
+          if (args.key === 'analysis') await goAccount.rememberModel(result.settings.ai);
         }
         else if (method === 'export') {
           const picked = await dialog.showSaveDialog(window, { title: '导出可迁移资料包', defaultPath: '小说资料导出.json', filters: [{ name: '本地资料包', extensions: ['json'] }] });
@@ -441,28 +688,63 @@ app.whenReady().then(async () => {
         return { ok: true, result };
       }
       if (method === 'importSelectedTexts') throw new Error('请通过文件选择窗口导入文本');
-      if (method === 'sendCowriting' && workId === activeWork && memorySettings?.enabled) await startMemory(memorySettings);
-      if (['memlayerStatus', 'memlayerMemory', 'memlayerPropose', 'memlayerReview', 'memlayerRetract'].includes(method) && workId === activeWork) await startMemory(memorySettings);
-      const result = await rpc(method, args, workId);
+      if (method === 'undo' && activeWork === workId) {
+        const flushed = await flushRenderer();
+        if (!flushed.ok) throw new Error('编辑器里的手改尚未保存，已暂停批次撤销。');
+      }
+      if (method === 'grantExternalDirectory') throw new Error('请通过文件夹选择窗口连接目录');
+      if (method === 'respondCowritingFileApproval' && workId !== activeWork) throw new Error('作品已切换，请回到原对话授权。');
+
+      if (workId === activeWork && (method === 'sendCowriting' || /^memlayer[A-Z]/u.test(method))) await startMemory();
+      const settingsFile=modelStateFile;
+      const result = await rpc(method, ['sendCowriting', 'getCowriting'].includes(method) ? { ...args, desktop: true } : args, workId);
       if (method === 'updateSettings' && result?.id === activeWork) {
-        if (args.ai) {
-          const base = connectionBase(result.settings.ai.baseUrl);
-          await writeJson(modelStateFile, { base });
-          approvedModelBase = base;
+        if(args.ai||args.modelProvider){
+          const provider=args.modelProvider?.id;
+          const base=connectionBase(args.ai?.baseUrl||'');
+          const id=isGoBase(base)?'go':isOpenAIBase(base)?'openai':null;
+          const cloud=new Set(approvedCloud);
+          let codex=approvedCodex;
+          let local=approvedModelBase;
+          if(args.modelProvider?.action==='remove'){
+            cloud.delete(provider);
+            if(provider==='codex')codex='';
+            if((provider==='go'&&isGoBase(local))||(provider==='openai'&&isOpenAIBase(local)))local='';
+            if(provider==='local'||provider==='custom')local='';
+          }else if(args.ai){
+            if(id){
+              if(args.ai.enabled)cloud.add(id);else {cloud.delete(id);if(local===base)local='';}
+              await accountFor(id).saveCatalogue(result.settings);
+            }else local=base;
+          }
+          await saveGrants(settingsFile,local,cloud,codex);
         }
-        memorySettings = result.settings.memlayer;
-        void startMemory(memorySettings);
       }
       return { ok: true, result };
     } catch (e) { return { ok: false, error: { code: e.code || 'ERROR', message: e.message, details: e.details || {} } }; }
   });
-  await window.loadURL('storydesk://app/index.html');
-  window.on('focus', () => { if (activeWork) rpc('refresh', {}, activeWork).catch(() => {}); });
-  if (focusRequested) focusMainWindow();
-  if (process.env.NOVEL_SCREENSHOT_PATH) { setTimeout(async () => { await fs.writeFile(process.env.NOVEL_SCREENSHOT_PATH, (await window.webContents.capturePage()).toPNG()); }, 4000); }
-}).catch(async e => { await fs.mkdir(app.getPath('userData'), { recursive: true }); await fs.writeFile(statePath('startup-error.txt'), e.stack || e.message); app.exit(1); });
-app.on('window-all-closed', () => app.quit());
+  await openWindow();
+}).catch(async e => {
+  const logPath = statePath('startup-error.txt');
+  await fs.mkdir(app.getPath('userData'), { recursive: true });
+  if (e?.stateFile) {
+    const message = `启动所需的状态文件无法读取或格式不符：\n\n${e.stateFile}\n\n1. 将损坏文件重命名备份（例如改为 ${path.basename(e.stateFile)}.broken）；\n2. 重新启动章间；\n3. 如需恢复作品列表或外观，可修复备份中的 JSON 后再放回原位置。`;
+    const logSaved = await fs.writeFile(logPath, `${message}\n\n${e.cause?.stack || e.stack || e.message}`).then(() => true, () => false);
+    dialog.showErrorBox('章间无法启动：状态文件损坏', logSaved ? `${message}\n\n详细错误已写入：\n${logPath}` : message);
+    app.exit(1);
+    return;
+  }
+  await fs.writeFile(logPath, e.stack || e.message);
+  app.exit(1);
+});
+app.on('window-all-closed',()=>app.quit());
 app.on('before-quit', event => {
   if (quitting || !worker) return; event.preventDefault(); quitting = true;clearTimeout(notifyTimer);
-  allowCloseAfterFlush().then(async ok => { if (!ok) { quitting = false; return; } await Promise.race([rpc('close'), new Promise(resolve => setTimeout(resolve, 10000))]); await worker.terminate(); closeMemlayer(); app.quit(); });
+  allowCloseAfterFlush().then(async ok => {
+    if (!ok) { quitting = false; return; }
+
+    await stopNeonReview()?.catch(() => {});
+
+    await Promise.race([rpc('close'), new Promise(resolve => setTimeout(resolve, 10000))]); await worker.terminate(); closeMemlayer(); app.quit();
+  });
 });

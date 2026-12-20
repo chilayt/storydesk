@@ -40,6 +40,7 @@ function keywords(value) {
 }
 
 export async function recallMemlayer(settings, workId, signal, fetcher = fetch, request = '', semanticRequest = request) {
+  if (settings?.unavailable) return { status: 'unavailable', items: [], signature: 'unavailable' };
   if (!settings?.enabled) return { status: 'disabled', items: [], signature: 'disabled' };
   const config = validateMemlayer(settings);
   if (!/^work_[a-zA-Z0-9_-]{1,80}$/.test(workId)) throw new AppError('VALIDATION', '作品 ID 无法绑定记忆');
@@ -48,7 +49,7 @@ export async function recallMemlayer(settings, workId, signal, fetcher = fetch, 
   const terms = keywords(query);
   // No retrievable question means no injection: unrelated facts must never be
   // pushed into the model just because they happen to be the most recent ones.
-  if (!terms.size) return { status: 'empty', items: [], available: 0, signature: hash(Buffer.from('no-query')) };
+  if (!terms.size) return { status: 'empty', items: [], available: 0, recalledIds: null, signature: hash(Buffer.from('no-query')) };
   const settled = await Promise.allSettled(projects.map(async project => {
     const url = new URL(config.baseUrl + '/v1/facts');
     // Pass the real query so the engine ranks by relevance (term overlap, then
@@ -71,14 +72,15 @@ export async function recallMemlayer(settings, workId, signal, fetcher = fetch, 
           ? { kind: 'author-preference' } : {}),
         ...(f.match === 'local-semantic' ? { match: 'local-semantic' } : {}),
     }));
-    return { items, available: ranked.length };
+    return { items, available: ranked.length, recalledIds: facts.map(f => f.id.slice(0, 110)) };
   }));
   signal?.throwIfAborted();
   const items = settled.flatMap(r => r.status === 'fulfilled' ? r.value.items : []);
   const available = settled.reduce((n, r) => n + (r.status === 'fulfilled' ? r.value.available : 0), 0);
   const failures = settled.filter(r => r.status === 'rejected').length;
   const status = failures === projects.length ? 'unavailable' : failures ? 'partial' : items.length ? 'ready' : 'empty';
-  return { status, items, available, signature: hash(Buffer.from(JSON.stringify({ status, items }))) };
+  const recalledIds = failures ? null : [...new Set(settled.flatMap(result => result.value.recalledIds))];
+  return { status, items, available, recalledIds, signature: hash(Buffer.from(JSON.stringify({ status, items }))) };
 }
 
 
@@ -101,6 +103,7 @@ function scopeLabel(scope) {
 }
 
 async function bridge(settings, path, { method = 'GET', body, signal, fetcher = fetch } = {}) {
+  if (settings?.unavailable) throw new AppError('MEMORY', '本地记忆正在恢复连接，请稍后重试。');
   const config = validateMemlayer(settings);
   if (!config.enabled) throw new AppError('VALIDATION', '共享记忆尚未启用');
   const url = new URL(config.baseUrl + path);
@@ -118,6 +121,7 @@ async function bridge(settings, path, { method = 'GET', body, signal, fetcher = 
 }
 
 export async function memlayerHealth(settings, signal, fetcher = fetch) {
+  if (settings?.unavailable) return { enabled: true, status: 'unavailable', available: 0, message: '本地记忆暂不可用，请稍后重试。' };
   const config = validateMemlayer(settings);
   if (!config.enabled) return { enabled: false, status: 'disabled', available: 0 };
   try {
@@ -140,7 +144,7 @@ export function memlayerScopes(settings, workId) {
 function resolveScope(settings, workId, scope) {
   if (!SCOPES.includes(scope)) throw new AppError('VALIDATION', '请选择本作品或作者共享');
   const selected = memlayerScopes(settings, workId).find(item => item.scope === scope);
-  if (!selected) throw new AppError('VALIDATION', '共享记忆须先在设置中填写作者共享命名空间');
+  if (!selected) throw new AppError('VALIDATION', '当前作品没有已登记的作者共享范围。');
   return selected;
 }
 
@@ -177,23 +181,21 @@ export async function proposeMemlayerCandidate(settings, { workId, scope, text, 
   return { id: row.id, scope, scopeLabel: scopeLabel(scope), status: row.status, text: row.text, hash: row.content_hash, source: row.source_event_id, duplicate: !!data.result?.duplicate };
 }
 
-export async function reviewMemlayerCandidate(settings, { workId, scope, decision, id, hash, supersedesFactId, expectedTargetHash, reason }, signal, fetcher = fetch) {
+export async function reviewMemlayerCandidate(settings, { workId, scope, decision, id, hash, supersedesFactId, expectedTargetHash, targetHash = expectedTargetHash, reason }, signal, fetcher = fetch) {
   if (!['approve', 'reject', 'approve-replacement', 'approve-exception'].includes(decision)) throw new AppError('VALIDATION', '请选择确认或拒绝');
   const updatesExisting = decision === 'approve-replacement' || decision === 'approve-exception';
   if (reason && (decision !== 'reject' || !['only_once', 'scope_too_broad', 'already_exists'].includes(reason))) {
     throw new AppError('VALIDATION', '候选拒绝原因无效');
   }
+  if (targetHash !== undefined && (!updatesExisting || !/^[a-f0-9]{64}$/u.test(targetHash))) throw new AppError('VALIDATION','旧记忆的核对版本无效，请重新读取');
   if (updatesExisting && !supersedesFactId) throw new AppError('VALIDATION', '请选择待替换的旧记忆');
-  if (expectedTargetHash !== undefined && (!updatesExisting || !/^[a-f0-9]{64}$/u.test(expectedTargetHash))) {
-    throw new AppError('VALIDATION', '旧记忆的核对版本无效，请重新读取');
-  }
   const { project } = resolveScope(settings, workId, scope);
   if (!id || !hash) throw new AppError('VALIDATION', '候选或版本编号缺失，请刷新后重试');
   const data = await bridge(settings, '/v1/candidates/' + decision, {
     method: 'POST', signal, fetcher,
     body: { project, subject: SUBJECT, candidate_id: id, expected_hash: hash,
       ...(updatesExisting ? { supersedes_fact_id: supersedesFactId } : {}),
-      ...(expectedTargetHash ? { expected_target_hash: expectedTargetHash } : {}),
+      ...(updatesExisting && targetHash ? { expected_target_hash: targetHash } : {}),
       ...(reason ? { note: reason } : {}) },
   });
   const result = data.result || {};
@@ -215,10 +217,9 @@ export async function listMemlayerFacts(settings, { workId, scope = 'work', offs
   if (!Number.isSafeInteger(offset) || offset < 0) throw new AppError('VALIDATION', '记忆页码无效');
   const limit = countOnly ? 1 : 20;
   const params = new URLSearchParams({
-    project, mode: 'current', confirmed_only: 'true', include_inferred: 'false', limit, offset,
+    project, mode: 'current', confirmed_only: 'true', include_inferred: 'false', limit, offset, ...(!countOnly?{review_hash:'true'}:{}),
   });
   if (authorNotesOnly) params.set('subject', SUBJECT);
-  if (!countOnly) params.set('review_hash', 'true');
   if (search) params.set('filter', String(search).trim().slice(0, 200));
   const data = await bridge(settings, '/v1/facts?' + params, { signal, fetcher });
   if (!Array.isArray(data.facts) || !Number.isSafeInteger(data.total)) {
@@ -228,7 +229,7 @@ export async function listMemlayerFacts(settings, { workId, scope = 'work', offs
     .filter(row => row?.project === project && row.status === 'current' && row.confirmed === true)
     .map(row => ({ id: row.id, scope, scopeLabel: scopeLabel(scope), text: row.text,
       source: (row.source_ids || []).join('、'), validFrom: row.valid_from,
-      reviewHash: /^[a-f0-9]{64}$/u.test(row.review_hash) ? row.review_hash : undefined }));
+      ...(/^[a-f0-9]{64}$/u.test(row.review_hash) ? { reviewHash: row.review_hash } : {}) }));
   return { facts, total: data.total, offset, limit };
 }
 

@@ -6,6 +6,16 @@ export const historicalDeliveryChecks = [...sharedDeliveryChecks, 'skill_modifie
 export const modernIndustrialChecks = [...sharedDeliveryChecks, 'industrial_exposition'];
 export const deliveryCheckIds = new Set([...historicalDeliveryChecks, ...modernIndustrialChecks]);
 
+export const commonProseRules = '通用文笔规范，适用于所有作品。' +
+  '指代与动作主语要能连着读也能听清。逐句核对动作的发起者、对象和部位归属。同一句尽量避免用两个同音的他或她分别指向两人，包括主语与宾语、领属语。' +
+  '同段连续换人时用姓名、称谓或分段，同一人连续动作且指向唯一时可以承用代词或省略。' +
+  '动作句的重点是动作、必要部位和反应。省去随动作附带的外貌、身形、肌肤或衣着修饰，尤其避免在施受双方的身体上同时堆修饰。' +
+  '初见亮相、刻意突出美感或视角人物此刻确有观察时，可挑一笔有作用的具体细节或比喻。保留能说明动作、辨认、伤势或后果的细节，必要时单独写观察。' +
+  '身份、履历、设定用事实或有效细节交代，避免用标签代替人物表现。' +
+  '选择准确、自然的词。遇到空泛的「X之感」「X的感觉」、成串形容和套语，按实际感受改写；有实际含义的词和术语照用。' +
+  '心理、旁白和对白能补充因果、判断、人物口气或转折时保留，紧邻文字仅同义复述时收去。对白的身份、对象、场合和知情范围查当前人物档案和前情。' +
+  '比喻区分实际描写和推测，配额、禁词、短句等量化硬线按本作品启用的规则执行。';
+
 export function usesTangWording(rules) {
   if (rules.wordingPolicy !== undefined) return rules.wordingPolicy === 'tang';
   // Older works opted in by putting a specific Tang period in their own rule file.

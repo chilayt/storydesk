@@ -39,6 +39,14 @@ export function creativeTaskStamp(task) {
   return hash(Buffer.from(JSON.stringify([task.goal, task.notes, task.referenceIds, task.annotations, task.status])));
 }
 
+export function creativeTaskChange(next, { taskHash, filePath, ...record }) {
+  record.updated_at = stamp();
+  const body = JSON.stringify(record, null, 2);
+  Object.assign(next.creativeTasks.find(row => row.id === record.id), { title: record.title, status: record.status,
+    updated_at: record.updated_at, hash: hash(Buffer.from(body)) });
+  return { path: filePath, expectedHash: taskHash, text: body };
+}
+
 export async function requireCreativeTask(workspace, taskId, documentId, sceneId = null, { allowArchived = false } = {}) {
   if (!taskId) return null;
   const task = await readCreativeTask(workspace, taskId);
@@ -154,12 +162,8 @@ export const creativeTaskMethods = {
         record.recoveryDraft = { sourceHash: recoveryDraft.sourceHash, text: text(recoveryDraft.text, 1000000, '任务恢复草稿'), saved_at: stamp() };
       }
     }
-    const beforeHash = record.taskHash; delete record.taskHash; delete record.filePath;
-    record.updated_at = stamp();
-    const body = JSON.stringify(record, null, 2), next = structuredClone(this.project);
-    Object.assign(next.creativeTasks.find(t => t.id === id), { title: record.title, status: record.status,
-      updated_at: record.updated_at, hash: hash(Buffer.from(body)) });
-    await this.commit('保存创作任务与批注', [{ path: taskPath(id), expectedHash: beforeHash, text: body }], next);
+    const next = structuredClone(this.project);
+    await this.commit('保存创作任务与批注', [creativeTaskChange(next, record)], next);
     return readCreativeTask(this, id);
   },
 };

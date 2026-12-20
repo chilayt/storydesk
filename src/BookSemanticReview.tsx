@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { primaryModelLabel } from './primaryModelLabel';
 import { bookCitationKey, dateText, type AppContext, type BookReviewReturn } from './domain';
 import type { Evidence } from './BookReview';
 import { Badge } from './components';
@@ -90,10 +91,10 @@ export function BookSemanticReview({ ctx, reportId, disabled, needsRescan, sourc
   const finished = visible?.items.filter(row => ['pending', 'candidate', 'failed', 'interrupted'].includes(row.status)).length || 0;
   const detail = (key: string, open = false) => ({ 'data-book-detail': key, open: open || openDetails?.includes(key) || undefined });
   return <section className="book-semantic-review" aria-label="语义复核记录">
-    <p className="muted">使用当前作品后台模型，每项送审指定摘录。复核意见供作者核对，写回仍从对应的正文或事件核对入口确认。</p>
+    <p className="muted">{primaryModelLabel(ctx.work)}。每项送审指定摘录，复核意见由作者核对后再写回。</p>
     <div className="studio-actions">{historyRun ? <button onClick={() => { setHistoryError(''); onHistory(); }}>返回本轮复核</button>
       : run?.active ? <button onClick={() => void call('stopBookSemanticReview', { reportId }).catch(problem => setError(problem.message))}>停止语义复核</button>
-      : <button className="primary" disabled={disabled || needsRescan || busy || !sourceCount || run === undefined} onClick={() => void start()}>
+      : <button className="primary" disabled={disabled || !ctx.work.writingModel.enabled || needsRescan || busy || !sourceCount || run === undefined} onClick={() => void start()}>
         {run ? '重新复核全部' : `开始复核 ${sourceCount} 项`}</button>}
       {visible && <span className="muted" role="status">{historyRun && `历史记录 · ${dateText(visible.createdAt)} · `}已处理 {finished}/{visible.items.length} 项</span>}</div>
     <details className="book-review-entry" data-book-detail="semantic-history" open={historyOpen} onToggle={event => {
@@ -131,7 +132,7 @@ export function BookSemanticReview({ ctx, reportId, disabled, needsRescan, sourc
         <OpinionContent record={item.previousCandidate} onSource={onSource}/>
       </details>}
       {!historyRun && !visible.active && ['failed', 'pending', 'interrupted'].includes(item.status) &&
-        <button disabled={busy || disabled || needsRescan} onClick={() => void start([item.id])}>重试本项</button>}
+        <button disabled={busy || disabled || !ctx.work.writingModel.enabled || needsRescan} onClick={() => void start([item.id])}>重试本项</button>}
     </details>)}
   </section>;
 }

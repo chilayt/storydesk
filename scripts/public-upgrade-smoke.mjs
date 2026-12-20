@@ -9,13 +9,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright-core';
 import { UUID } from 'builder-util-runtime';
 
-const [previous, current] = process.argv.slice(2);
+const unpacked=process.argv[2]==='--unpacked';
+const [previous, current] = process.argv.slice(unpacked?3:2);
 if (!previous || !current) throw new Error('Pass the previous and current Windows installer paths.');
 const run = promisify(execFile);
 const candidate = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const appId = candidate.build.appId;
 const installedKey = UUID.v5(appId, UUID.parse('50e065bc-3134-11e6-9bab-38c9862bdaf3'));
-for (const hive of ['HKCU', 'HKLM']) {
+if(unpacked)for(const file of [previous,current]){
+  assert.equal(path.basename(file),'章间.exe');
+  await fs.access(path.join(path.dirname(file),'resources','app.asar'));
+}
+if(!unpacked)for (const hive of ['HKCU', 'HKLM']) {
   for (const flag of ['/reg:64', '/reg:32']) {
     const registered = await run('reg.exe', ['query', [hive,'Software','Microsoft','Windows','CurrentVersion','Uninstall',installedKey].join(String.fromCharCode(92)), flag])
       .then(() => true, error => { if (error.code === 1) return false; throw error; });
@@ -26,9 +31,9 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'storydesk-upgrade-'));
 const profile = path.join(root, 'profile');
 const work = path.join(root, '远灯录');
 const installation = path.join(root, 'installation');
-const currentApp = path.join(installation, '章间.exe');
+const currentApp = unpacked?path.resolve(current):path.join(installation, '章间.exe');
 const compare = async file => fs.readFile(path.join(work, file), 'utf8');
-const runInstaller = installer => run(path.resolve(installer), ['/S', '/D=' + installation], {windowsHide:true, timeout:120000});
+const runInstaller = installer => unpacked?Promise.resolve():run(path.resolve(installer), ['/S', '/D=' + installation], {windowsHide:true, timeout:120000});
 const env = {...process.env, NOVEL_USER_DATA:profile, NOVEL_DEFAULT_WORK:work};
 for (const key of ['ELECTRON_RUN_AS_NODE','NOVEL_TEST_MODE','NOVEL_LOCAL_LAUNCHER','NOVEL_ASR_ROOT','NOVEL_PYTHON']) delete env[key];
 
@@ -48,6 +53,11 @@ const answer = '远灯录模拟回复。';
 const preference = '写远灯录的风灯场景时，优先写声音，再写动作。';
 const prompts = [];
 const provider = createServer(async (request, response) => {
+  if(request.method==='GET'){
+    response.setHeader('content-type','application/json');
+    response.end(JSON.stringify({ data:[{id:'fixture-model'}] }));
+    return;
+  }
   const buffers = [];
   for await (const chunk of request) buffers.push(chunk);
   prompts.push(JSON.parse(Buffer.concat(buffers).toString('utf8')));
@@ -66,13 +76,16 @@ async function open(executablePath, expectedVersion, expectedMemoryVersion) {
   await page.getByRole('button', {name:'当前作品 远灯录', exact:true}).waitFor({timeout:20000});
   const state = await call('summary');
   assert.equal((await call('appInfo')).version, expectedVersion);
-  await call('memlayerStatus', {}, state.id);
-  const healthUrl = state.settings.memlayer.baseUrl + '/health';
+  const memory=await call('memlayerStatus', {}, state.id);
+  const endpoint=memory.baseUrl||state.settings.memlayer?.baseUrl;
+  assert.match(endpoint,/^http:\/\/127\.0\.0\.1:\d+$/u);
+  const healthUrl = endpoint + '/health';
   assert.equal((await (await fetch(healthUrl)).json()).version, expectedMemoryVersion);
   return state;
 }
 async function close() { await app?.close(); app = null; }
 async function removeInstallation() {
+  if(unpacked)return;
   const resolved = await fs.realpath(installation).catch(error => {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -95,7 +108,7 @@ async function removeInstallation() {
 const checks = [];
 try {
   await runInstaller(previous);
-  const old = await open(currentApp, '2.1.0-beta.1', '0.3.1');
+  const old = await open(unpacked?path.resolve(previous):currentApp, '2.2.0-beta.1', '0.3.1');
   assert.equal(old.documents.find(doc => doc.path === chapterPath)?.chapter, 1);
   assert.equal(old.documents.find(doc => doc.path === chapterPath)?.readOnly, true);
   assert.ok(old.characters.some(character => character.name === '沈禾'));
@@ -105,6 +118,8 @@ try {
   const saved = await call('saveDocument', {documentId:draft.id,expectedHash:draft.hash,text:'# 第二章 归桥\n\n沈禾听见钟响，收起风灯。\n'},old.id);
   const previousText = await compare(saved.document.path);
   await call('updateSettings', {ai,writingModel:'analysis'}, old.id);
+  await call('setKey',{baseUrl:ai.baseUrl,key:'synthetic-upgrade-key'},old.id);
+  assert.equal((await call('keyStatus',{baseUrl:ai.baseUrl},old.id)).configured,true);
   const task = await call('createCreativeTask',
     {kind:'chapter',documentId:draft.id,title:'风灯共写',goal:'记录风灯场景的偏好'},old.id);
   const turn = {documentId:draft.id,sceneId:null,taskId:task.id};
@@ -134,6 +149,9 @@ try {
     const memory = await call('memlayerMemory', {search:sourceId},old.id);
     assert.equal(memory.facts[0]?.text,preference);
     assert.equal(state.settings.ai.baseUrl,ai.baseUrl);
+    assert.equal(state.settings.ai.model,ai.model);
+    const credential=await call('keyStatus',{baseUrl:ai.baseUrl},old.id);
+    assert.ok(credential.configured&&credential.authorized);
     await call('sendCowriting', { ...turn, sourceHash: saved.document.hash, message: '在这条旧对话里继续讨论风灯。', mode: 'discuss' }, old.id);
     const continued = (await call('getCowriting', turn, old.id)).messages;
     assert.equal(continued.find(message => message.id === replyId)?.text, answer);
@@ -145,7 +163,7 @@ try {
     assert.ok(prompts.length > count && JSON.stringify(prompts.at(-1)).includes(preference));
   };
   await verifyPreserved();
-  checks.push('原位升级保留作品编号、草稿文本和版本、原对话、模型连接及已确认记忆。');
+  checks.push((unpacked?'切换解压版':'原位升级')+'保留作品编号、草稿文本和版本、原对话、模型连接及已确认记忆。');
   await close();
 
   await removeInstallation();
@@ -153,7 +171,7 @@ try {
   assert.ok((await fs.stat(profile)).isDirectory());
   await runInstaller(current);
   await verifyPreserved();
-  checks.push('卸载后重装，继续从保留的目录读取同一份草稿、对话和记忆。');
+  checks.push((unpacked?'再次打开新解压版':'卸载后重装')+'，继续从保留的目录读取同一份草稿、对话和记忆。');
 
   const revisedPreference = '写远灯录的风灯场景时，先写人物动作，再写声音。';
   await call('sendCowriting', { ...turn, sourceHash: saved.document.hash, message: revisedPreference, mode: 'discuss' }, old.id);
@@ -170,7 +188,10 @@ try {
   await call('memlayerRetract', { scope: 'work', factId: replacement.factId }, old.id);
   assert.equal((await call('memlayerMemory', {}, old.id)).facts.length, 0);
   checks.push('新版对照旧记忆版本，拒绝过期确认，能完成替换和撤回。');
-  console.log(JSON.stringify({passed:true, checks},null,2));
+  const report={passed:true,previous:'2.2.0-beta.1',current:candidate.version,mode:unpacked?'unpacked':'installer',checks};
+  await fs.mkdir('test-output',{recursive:true});
+  await fs.writeFile(path.join('test-output',candidate.version+'-upgrade-'+report.mode+'.json'),JSON.stringify(report,null,2));
+  console.log(JSON.stringify(report,null,2));
 } catch (error) {
   console.error(error);
   throw error;

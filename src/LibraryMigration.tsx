@@ -52,7 +52,7 @@ export function LibraryMigration({ ctx, onClose }: { ctx: AppContext; onClose: (
       <p>{result.directory} 已生成 {result.count} 份资料，其中 {result.pending} 份待核对。正文与档案会读取新库。</p>
       <div className="modal-footer"><button className="primary" onClick={onClose}>返回资料库</button></div>
     </> : <>
-      <p className="muted">已接入的资料会复制到新库。系统可按现有分类整理门派、世界设定、地点、功法与物资。</p>
+      <p className="muted">已接入的资料会复制到新库。可按作品分类整理人物、世界设定、地点与物品。</p>
       <div className="form-grid">
         <label>额外资料路径<input value={source} placeholder="作品内的 .md、.txt 或文件夹" disabled={busy}
           onChange={e => { setSource(e.target.value); setPreview(null); }}/></label>

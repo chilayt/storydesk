@@ -16,8 +16,10 @@ export function waitingTagLength(text) {
   return 0;
 }
 
-const textTools = new Set(['find_outline', 'find_characters', 'find_setting', 'read_reference', 'read_conversation_history', 'prepare_draft_action',
-  'find_workspace_files', 'open_workspace_file', 'prepare_workspace_edit', 'prepare_workspace_archive', 'create_writing_file', 'prepare_wording_review']);
+const textTools = new Set(['find_outline', 'find_characters', 'find_setting', 'read_reference', 'read_conversation_history', 'get_agent_capabilities', 'read_storydesk_interface', 'read_storydesk_source', 'prepare_draft_action',
+  'search_work_materials', 'inspect_workspace_state', 'search_work_conversations', 'inspect_material_impact',
+  'list_workspace_directory', 'read_workspace_material', 'find_workspace_files', 'open_workspace_file', 'prepare_workspace_edit', 'prepare_workspace_archive',
+  'create_writing_file', 'prepare_wording_review']);
 
 function validParameter(value, rule) {
   if (rule.type === 'string') return typeof value === 'string' && value.length >= (rule.minLength ?? 0) && value.length <= (rule.maxLength ?? Infinity);

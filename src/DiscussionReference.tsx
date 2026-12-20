@@ -11,8 +11,6 @@ export const DiscussionComposer = React.createContext<{
   replaceDocument: (id: string, item: Extract<DiscussionReference, { kind: 'document' }>) => void;
   startCharacter: (name: string) => Promise<boolean>;
   startStage: () => Promise<void>;
-  latestAnswer: string;
-  preparePrompt: (prompt: string) => void;
 } | null>(null);
 
 export function ReferenceButton({ item, disabled }: { item: DiscussionReference; disabled?: boolean }) {

@@ -103,14 +103,17 @@ function BookDecisionEditor({ item, decisions, onSave, onClose }: {
   </Modal>;
 }
 
-export function BookDesignCard({ items, disabled, onSave, onOpen }: {
+export function BookDesignCard({ items, disabled, onSave, onSaveMany, onOpen }: {
   items: BookDesignItem[]; disabled: boolean;
   onSave: (id: string, value: string) => Promise<boolean>;
+  onSaveMany: (ids: string[]) => Promise<boolean>;
   onOpen: (path: string) => void;
 }) {
   const [selected, setSelected] = useState<BookDesignItem>();
   const [text, setText] = useState('');
   const [saving, setSaving] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const pendingCharacters = items.filter(item => item.kind === 'character' && item.expectedHash === null && !item.savedAt);
   async function save() {
     if (!selected || saving) return;
     setSaving(true);
@@ -118,6 +121,8 @@ export function BookDesignCard({ items, disabled, onSave, onOpen }: {
     finally { setSaving(false); }
   }
   return <div className="book-design-card" aria-label="本轮整理的新书设计">
+    {pendingCharacters.length > 1 && <button disabled={disabled} onClick={() => setBatchOpen(true)}>
+      批量核对人物档案（{pendingCharacters.length}）</button>}
     {items.map(item => <div className="book-design-row" key={item.id}>
       <Icon name={item.kind === 'character' ? 'users' : item.kind === 'setting' ? 'world' : 'file'} size={18}/>
       <div><strong>{item.title}</strong><small>{labels[item.kind]}</small></div>
@@ -135,5 +140,32 @@ export function BookDesignCard({ items, disabled, onSave, onOpen }: {
         <button className="primary" disabled={saving || !text.trim()} onClick={() => void save()}>{saving ? '正在保存…' : '保存到本作品'}</button>
       </div>
     </Modal>}
+    {batchOpen && <BookDesignBatchReview items={pendingCharacters} disabled={disabled} onClose={() => setBatchOpen(false)} onSave={onSaveMany}/>}
   </div>;
+}
+
+function BookDesignBatchReview({ items, disabled, onClose, onSave }: {
+  items: BookDesignItem[]; disabled: boolean; onClose: () => void; onSave: (ids: string[]) => Promise<boolean>;
+}) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  async function save() {
+    setSaving(true);
+    try { if (await onSave(selected)) onClose(); }
+    finally { setSaving(false); }
+  }
+  return <Modal title="批量核对人物档案" onClose={() => { if (!saving) onClose(); }} wide>
+    <button disabled={saving || !items.length} onClick={() => setSelected(selected.length === items.length ? [] : items.map(item => item.id))}>
+      {selected.length === items.length ? '取消全选' : '全选'}</button>
+    {items.map(item => <div key={item.id}>
+      <label className="check-label"><input type="checkbox" disabled={saving} checked={selected.includes(item.id)}
+        onChange={event => { const checked = event.target.checked; setSelected(ids => checked ? [...ids, item.id] : ids.filter(id => id !== item.id)); }}/>
+        {item.title}</label>
+      <details><summary>查看档案与落盘位置</summary><p>{item.path}</p><p>作者原话「{item.quote}」</p>
+        <pre className="book-design-original">{item.text}</pre></details>
+    </div>)}
+    <div className="modal-footer"><button disabled={saving} onClick={onClose}>取消</button>
+      <button className="primary" disabled={disabled || saving || !selected.length} onClick={() => void save()}>
+        {saving ? '正在保存…' : `保存所选 ${selected.length} 份档案`}</button></div>
+  </Modal>;
 }

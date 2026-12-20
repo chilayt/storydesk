@@ -50,6 +50,7 @@ export function ConfirmPanel({ ctx, document: doc, onClose, onPublished }: { ctx
   onClose: () => void; onUpdated?: (d:SourceDocument)=>void; onPublished?: () => void }) {
   const prose = ['chapter', 'draft'].includes(doc.kind);
   const publishing = doc.kind === 'draft';
+  const [archiveChannel,setArchiveChannel]=useState('');
   const [kind, setKind] = useState(prose ? 'prose' : doc.kind === 'character' ? 'baseline' : doc.kind === 'plan' ? 'plan' : 'ruling');
   const [continuation, setContinuation] = useState(!!ctx.work.settings.gate.enabled && (doc.chapter || 0) > 1);
   const [pair, setPair] = useState(doc.chapter && doc.chapter > 1 ? `第${doc.chapter-1}章 → 第${doc.chapter}章` : '');
@@ -68,7 +69,8 @@ export function ConfirmPanel({ ctx, document: doc, onClose, onPublished }: { ctx
     const r = await ctx.act(() => chapterOutline
       ? ctx.call('confirmChapterOutline', { documentId: doc.id, expectedHash: doc.hash })
       : ctx.call('confirmRevision', { documentId: doc.id, sourceHash: doc.hash, kind,
-        sceneId: sceneId || null, reviewPlot: kind === 'prose', publishDraft: publishing }),
+        sceneId: sceneId || null, reviewPlot: kind === 'prose', publishDraft: publishing,
+        archiveChannel:kind==='prose'?archiveChannel||undefined:undefined }),
       chapterOutline ? '章纲已定案，供本章创作读取' : publishing ? '已发布为正式正文，资料变化将进入章节核对' :
         kind === 'prose' ? '这一版本已确认，资料变化将进入章节核对' : '这一版本已确认，归档任务已登记');
     setBusy(false);
@@ -85,6 +87,14 @@ export function ConfirmPanel({ ctx, document: doc, onClose, onPublished }: { ctx
     </div>}
     {kind==='prose'&&<ObligationGate ctx={ctx} documentId={doc.id} sceneId={sceneId} onState={setObligationsPassed} onOpen={()=>{onClose();ctx.navigate({page:'obligations',documentId:doc.id});}}/>}
     {kind==="prose"&&ctx.work.settings.gate.enabled&&report&&<label className="check-label"><input type="checkbox" checked={metricsReviewed} onChange={e=>setMetricsReviewed(e.target.checked)}/>已查看量化指标、软线与承接报告，确认本版可以归档</label>}{!chapterOutline && !ctx.work.writingModel.enabled && <div className="notice">模型尚未启用。你仍可确认版本，任务会在更新中心等待配置，不会发送材料。</div>}
+    {kind==='prose'&&<label>确认后自动提取资料
+      <select value={archiveChannel} disabled={busy} onChange={e=>setArchiveChannel(e.target.value)}>
+        <option value="">沿用后台模型（未启用则等待配置）</option>
+        <option value="neon">Antigravity Neon</option>
+        {ctx.work.writingModel.provider==='codex'&&<option value="codex">Codex · {ctx.work.writingModel.model}</option>}
+      </select>
+      {archiveChannel&&<small>仅本版本。确认后将本稿、相关人物状态和伏笔发送给所选服务，自动提取的变化仍须逐项核对。</small>}
+    </label>}
     {kind === 'plan' && <div className="notice">定案供规划和写作参考。已发生的剧情以确认正文为准。</div>}
     {replacedOutline && <div className="notice warning">确认后，本章定案将从「{replacedOutline}」切换到这份设计。</div>}
     <div className="modal-footer"><button onClick={onClose}>返回核对</button><button className="primary" disabled={busy || (kind === 'prose' && (!obligationsPassed || report?.gatePolicyVersion!==2 || !['passed','not_required'].includes(report?.status) || (ctx.work.settings.gate.enabled&&!metricsReviewed)))} onClick={confirm}><Icon name="check"/>{busy ? '正在处理…' : publishing ? '发布为正文' : chapterOutline ? '确认章纲定案' : '确认版本并登记归档'}</button></div>
@@ -140,7 +150,7 @@ export function Reader({ ctx, nav }: { ctx: AppContext; nav: Navigation }) {
   const diskHash = diskDocument?.hash, diskPath = diskDocument?.path;
   useEffect(()=>{let live=true;if(doc&&diskHash&&(doc.hash!==diskHash || doc.path!==diskPath)&&!dirtyRef.current)ctx.call('readDocument',{documentId:id}).then(d=>{if(live&&!dirtyRef.current){setDoc(d);setText(normalized(d.text||''));setSaved(normalized(d.text||''));}}).catch(e=>ctx.notify(e.message,true));return()=>{live=false;};},[id,diskHash,diskPath]);
   useEffect(() => {
-    if (doc?.kind !== 'draft' || doc.historical) return;
+    if (!doc || !canEdit || doc.kind === 'chapter') return;
     let current = true;
     ctx.call('getWorkspaceDraftEdit', { documentId: doc.id, sourceHash: doc.hash }).then(result => {
       if (current) setAgentMarks({ hash: doc.hash, ...result });
@@ -148,13 +158,13 @@ export function Reader({ ctx, nav }: { ctx: AppContext; nav: Navigation }) {
     return () => { current = false; };
   }, [ctx.call, doc?.id, doc?.hash, doc?.kind, doc?.historical]);
   useEffect(() => {
-    if (!doc || doc.historical || doc.readOnly) return;
+    if (!doc || doc.historical || doc.readOnly && !nav.compareHash) return;
     let active = true;
     ctx.call('versions', { documentId: doc.id }).then(versions => {
       if (active) setHistory({ id: doc.id, versions });
     }).catch(() => {});
     return () => { active = false; };
-  }, [doc?.id, doc?.hash, doc?.historical, doc?.readOnly]);
+  }, [doc?.id, doc?.hash, doc?.historical, doc?.readOnly, nav.compareHash]);
   useEffect(() => { if (!dirty || !doc) return; const t = setTimeout(() => ctx.call('setDraft', { documentId: doc.id, text, baseHash: doc.hash }).catch(e => ctx.notify(e.message, true)), 1200); draftTimer.current = t; return () => clearTimeout(t); }, [text, dirty, doc?.id]);
   async function save() {
     if (!dirty) return true;
@@ -200,7 +210,7 @@ export function Reader({ ctx, nav }: { ctx: AppContext; nav: Navigation }) {
     try {
       await window.storyDesk.flushNow();
       const result = await ctx.act(() => ctx.call('undoCowritingDraftEdit', { documentId: doc.id, sourceHash: doc.hash }),
-        '已撤回本次修改，可从原对话再次应用。');
+        '已撤回本次修改。');
       if (result) {
         setDoc(result.document);
         setText(normalized(result.document.text));
@@ -240,6 +250,14 @@ export function Reader({ ctx, nav }: { ctx: AppContext; nav: Navigation }) {
       }
     }
   }
+  useEffect(() => {
+    if (!nav.compareHash || doc?.id !== nav.documentId || history?.id !== doc?.id || !doc || !history) return;
+    if (nav.sourceHash !== doc.hash || !history.versions.some(row => row.hash === nav.compareHash)) {
+      ctx.notify('版本已变化，请重新比较。', true);
+      return;
+    }
+    setVersions(nav.compareHash);
+  }, [nav.compareHash, nav.reviewRequestId, nav.documentId, nav.sourceHash, doc?.id, doc?.hash, history]);
   const showDirectory = isChapter || !doc && !nav.documentId;
   const readingPalette = theme === 'light' || theme === 'paper' || theme === 'dark' ? windowAppearance[theme] : null;
   return <div ref={reader} className={`reader-layout${showDirectory ? ' reader-has-directory' : ''}`}
@@ -356,7 +374,7 @@ export function Reader({ ctx, nav }: { ctx: AppContext; nav: Navigation }) {
     {classify && doc && <ClassifyMaterial ctx={ctx} doc={doc} onClose={() => setClassify(false)} onClassified={d => setDoc({ ...doc, ...d })}/>}
     {setting && doc && <SettingInfo ctx={ctx} initialDocumentId={doc.id} onClose={() => setSetting(false)}/>}
     {versions && doc && <ReaderVersions key={doc.id} ctx={ctx} document={doc} currentText={saved} options={comparison} initial={versions}
-      restoreBlocked={dirty || aiWriting || saving || !canEdit}
+      restoreBlocked={dirty || !!recovery && versions !== 'recovery' || aiWriting || saving || !canEdit}
       onClose={() => setVersions('')} onRestore={old => {
         setText(old); if (!inlineEditing) setEditing(true); setVersions('');
       }}/>}

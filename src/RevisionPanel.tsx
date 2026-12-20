@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { primaryModelLabel } from './primaryModelLabel';
 import type { AppContext, SourceDocument } from './domain';
 import { Modal, Badge, Markdown, Icon } from './components';
 import { MemoryEditor } from './MemoryEditor';
@@ -63,7 +64,7 @@ export function RevisionPanel({ctx,document:doc,report,initialId,onApplied,onClo
     {!coWriting && <div className="notice">会参考本章、前章结尾、后章开头、截至本章的人物资料和关系、文风规则及作者用词裁定。无法靠措辞解决的承接或剧情问题会单列说明。</div>}
     {error&&<div className="notice danger">{error}</div>}
     {!proposal && initialId && !error && <p role="status">正在读取候选稿…</p>}
-    {!proposal&&!initialId&&<div className="revision-start"><p>生成建议会使用作品设置中的模型与预算。生成后可以逐项勾选、手动改写，或保留原句。</p><button className="primary" disabled={busy||!report||!ctx.work.writingModel.enabled} onClick={generate}><Icon name="edit"/>{busy?`AI 正在分析 · ${progress}`:'生成修订建议'}</button>{busy&&taskId&&<button onClick={()=>ctx.call('cancelRevision',{id:taskId})}>取消分析</button>}</div>}
+    {!proposal&&!initialId&&<div className="revision-start"><p>{primaryModelLabel(ctx.work)}。修订建议沿用本书预算，可逐项勾选、手动改写或保留原句。</p><button className="primary" disabled={busy||!report||!ctx.work.writingModel.enabled} onClick={generate}><Icon name="edit"/>{busy?`AI 正在分析 · ${progress}`:'生成修订建议'}</button>{busy&&taskId&&<button onClick={()=>ctx.call('cancelRevision',{id:taskId})}>取消分析</button>}</div>}
     {proposal&&<>{proposal.stale&&<div className="notice danger">{proposal.staleReason || '正文已有新版本，此建议保留供参考。请关闭后重新检查、生成，当前建议不能覆盖新稿。'}</div>}{proposal.status==='applied'&&<div className="notice">此批建议已应用，可在版本与恢复中查看原稿。</div>}
       <MemoryTrace ctx={ctx} run={ctx.work.memoryRuns?.find(r=>r.id===proposal.memoryRunId)} compact/>
       <div className="list-toolbar"><span>{selected.length} / {rows.length} 项已选</span><div className="actions">{rows.length > 1 && <>

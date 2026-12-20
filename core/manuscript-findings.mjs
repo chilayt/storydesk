@@ -193,6 +193,42 @@ export function machineFindings(text, gate, rules = {}, spans = manuscriptSpans(
   const add = (data, position) => rows.push(finding(text, lines, { origin: 'machine', ...data }, position));
   formatFindings(text, add, gate.quotationStyle ?? rules.quotationStyle);
   const dialogue = [...text.matchAll(/“[^”]*”/gu)].map(m => ({ start: m.index, end: m.index + m[0].length }));
+  const otherQuotes = [...text.matchAll(/「[^」]*」|『[^』]*』|"[^"\r\n]*"/gu)]
+    .map(m => ({ start: m.index, end: m.index + m[0].length }));
+  const quoted = [...dialogue, ...otherQuotes];
+  let lastSentence = null;
+  for (const span of spans) {
+    for (const sentence of span.text.matchAll(/[^；;。！？!?\r\n]+/gu)) {
+      const body = sentence[0].trim();
+      if (!body) continue;
+      const start = span.start + sentence.index + sentence[0].indexOf(body);
+      const end = start + body.length;
+      // Blank quoted dialogue at the same offsets so narrator clues stay independently locatable.
+      let narration = body;
+      for (const quote of quoted) {
+        const left = Math.max(0, quote.start - start), right = Math.min(body.length, quote.end - start);
+        if (left < right) narration = narration.slice(0, left) + ' '.repeat(right - left) + narration.slice(right);
+      }
+      const pronouns = [...narration.matchAll(/(?<![其吉无利排])[他她](?![们人处方国者乡日岁年律])/gu)];
+      const first = pronouns[0]?.[0];
+      const mixed = !!first && pronouns.some(match => match[0] !== first);
+      const direct = /([他她])(?:看着|望向|盯着|瞪着|扶住|推开|替|为|冲着|对着)\1(?![们人处方国者乡日岁年律])/u.exec(narration);
+      if (mixed || direct && pronouns.some(match => match.index === direct.index)) {
+        add({ category: 'style', severity: 'reminder',
+          message: '同句有两处同音代词，请听读核对动作主语、对象及部位归属。' }, { start, end });
+      } else if (first && lastSentence?.paragraph === span.paragraph && lastSentence.pronoun !== first) {
+        add({ category: 'style', severity: 'reminder',
+          message: '同段相邻句出现同音代词，请听读核对动作主语和对象是否换人。' },
+        { start: lastSentence.start, end });
+      }
+      lastSentence = first && !mixed ? { pronoun: first, start, paragraph: span.paragraph } : null;
+      if (/(?:伸手|抬手|伸出|抬起|扶住|扶起|掀开|跨过|迈过|递给|端来|按住|捏住|托住|攥住|握住|撑开|扳开|扣住|接过|摸上|抚上|抓住|屈膝|迈步)/u.test(narration) &&
+          /(?:宽厚|粗糙|粗粝|修长|白皙|雪白|细长|光滑|滑润|细腻|细嫩|纤细|白净|柔嫩){1,3}的?(?:大手|双手|手掌|掌心|手指|十指|双腿|长腿|小腿|大腿|肩膀|腰身|肌肤|皮肤|颈项)/u.test(narration)) {
+        add({ category: 'style', severity: 'reminder',
+          message: '动作句夹带肢体修饰，请核对是否服务于动作、观察或人物亮相。' }, { start, end });
+      }
+    }
+  }
   const rulesByTerm = new Map((rules.wording || []).map(rule => [rule.term, rule]));
   for (const n of wordingNotices(gate.output)) {
     if (rulesByTerm.has(n.term)) continue;

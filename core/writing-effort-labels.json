@@ -1,0 +1,12 @@
+{
+  "none": "关闭",
+  "disabled": "关闭",
+  "enabled": "开启",
+  "minimal": "极低",
+  "low": "低",
+  "medium": "中",
+  "high": "高",
+  "xhigh": "极高",
+  "max": "最大",
+  "ultra": "Ultra"
+}

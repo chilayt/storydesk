@@ -1,4 +1,5 @@
 import React, { useContext, useEffect, useId, useRef, useState } from 'react';
+import { primaryModelLabel } from './primaryModelLabel';
 import type { AppContext, Navigation } from './domain';
 import { Badge, Empty, Icon, Modal } from './components';
 import { RevisionPanel } from './RevisionPanel';
@@ -34,6 +35,7 @@ type SpecialReview = {
 type Report = {
   id: string; sourceHash: string; checked_at?: string; path: string; passages: number; paragraphs: number; stale: boolean; active: boolean;
   semanticStatus: string; model?: string; error?: string; issues: Issue[]; totals: Record<Category, number>;
+  boundary?: {id:string;checked:boolean;points:{person:string;label:string;quote:string;claim:string;reason:string;basis:{title:string;quote:string}[]}[]}[];
   coverage: { id: string; line: number; checked: Category[] }[];
   gate: { status: string; output: string; gatePolicyVersion: number };
   specialReview?: SpecialReview;
@@ -154,7 +156,7 @@ export default function ManuscriptReview({ ctx, nav, activeView }: { ctx: AppCon
         if (live) { setReport(result); setProgress(current); }
     }).catch((e: Error) => { if (live) setError(e.message); }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [doc?.id, doc?.hash]);
+  }, [doc?.id, doc?.hash, activeView, nav.sourceHash]);
   useEffect(() => {
     if (!doc || pane !== 'history') return;
     let live = true;
@@ -445,9 +447,10 @@ export default function ManuscriptReview({ ctx, nav, activeView }: { ctx: AppCon
         {stopping || progress?.phase === 'stopping' ? '正在停止…' : '停止核对'}</button>
         : <button className="primary" disabled={loading || busyWithResearch} onClick={() => void check(true, valid && report?.semanticStatus === 'complete')}>
           <Icon name="shield" size={15}/>{canResume ? '补查未完成段落' : valid && report?.semanticStatus === 'complete' ? '重新运行 AI 全文核对' : '核对全文'}</button>}
-      {!active && <button className="text-button" disabled={loading || busyWithResearch} onClick={() => void check(false)}>仅机检</button>}
-      <button className="text-button" onClick={openManuscript}>打开整份原稿</button>
+      {!active && <button disabled={loading || busyWithResearch} onClick={() => void check(false)}>仅机检</button>}
+      <button onClick={openManuscript}><Icon name="book" size={15}/>打开整份原稿</button>
     </div>}
+    {doc && <p className="muted small-text">{primaryModelLabel(ctx.work)}{!ctx.work.writingModel.enabled && '，可先运行机检'}</p>}
     {!editReview && !ruling && !batchWording && !carrySelection && !imported && !legacyDiff && errorNotice}
     {active && <p className="manuscript-review-progress" role="status">{progressText}</p>}
     {doc && <div className="manuscript-view-tabs" role="group" aria-label="核对记录范围">
@@ -461,7 +464,7 @@ export default function ManuscriptReview({ ctx, nav, activeView }: { ctx: AppCon
     </>}
     {pane === 'open' && !report && loading && !active && <p className="muted" role="status">正在读取核对结果…</p>}
     {pane === 'open' && !report && !loading && !active && <Empty title={doc ? '这份稿件还没有核对报告' : '先选择一份稿件'}
-      detail={doc ? '全文核对包含离线机检与分段 AI 审读。AI 审读使用本作品当前配置的模型。' : '可以从正文、章节草稿中选择，也可以导入 Markdown 或纯文本。'}/>}
+      detail={doc ? '全文核对包含离线机检与主模型分段审读。' : '可以从正文、章节草稿中选择，也可以导入 Markdown 或纯文本。'}/>}
     {pane === 'open' && report && <>
       {!valid && <div className="notice warning">这里显示上一版报告。运行当前版机检后可继续处理，改动记录可在「已处理」查看。</div>}
       {proposedBatch && <div className="notice">
@@ -483,6 +486,18 @@ export default function ManuscriptReview({ ctx, nav, activeView }: { ctx: AppCon
           : semanticLabels[report.semanticStatus] || semanticLabels.partial}</span>}
         <span>{report.paragraphs} 段{report.passages !== report.paragraphs ? `，${report.passages} 个核对片段` : ''}{report.model ? ` · ${report.model}` : ''}</span>
       </div>
+      {report.boundary && <details className="manuscript-wording-group">
+        <summary>人物知情核对 · 已回执 {report.boundary.filter(r=>r.checked).length} / {report.passages} 段</summary>
+        {report.boundary.map(row=><div key={row.id}>
+          {!row.checked&&<p>片段 {row.id} · 待补查</p>}
+          {row.points.map((p,i)=><div key={i}>
+            <strong>{p.person} · {p.label}</strong>
+            <p>「{p.quote}」 · {p.claim}</p><p>{p.reason}</p>
+            {p.basis.map((b,j)=><p key={j} className="muted">{b.title} · {b.quote}</p>)}
+          </div>)}
+        </div>)}
+        <small>仅列有回执的信息点，依据不足由作者核对。</small>
+      </details>}
       {report.specialReview && <details className="manuscript-wording-group">
         <summary>比喻与疑点回执 · 本章 {quotaLabel(report.specialReview.chapter)}
           {report.specialReview.missing > 0 && ` · ${report.specialReview.missing} 条漏答`}

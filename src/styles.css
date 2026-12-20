@@ -3271,6 +3271,13 @@ kbd {
   font-size: 11px;
 }
 
+.go-model-settings { margin-block: 10px 16px; }
+.go-model-settings ul { display: grid; gap: 3px; padding: 0; margin: 7px 0 12px; list-style: none; max-width: 30rem; }
+.go-model-settings li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.go-model-settings li > span { overflow-wrap: anywhere; }
+.go-model-settings .input-actions { flex-wrap: wrap; }
+.go-model-settings .input-actions > input { flex-basis: 12rem; }
+
 .settings-page .notice {
   color: var(--studio-ink);
   background: var(--studio-ground);

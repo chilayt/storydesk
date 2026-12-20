@@ -124,7 +124,7 @@ export const researchMethods = {
     return { ...candidate, hash: beforeHash };
   },
 
-  async createResearchCandidate({ sourceIds, discussion }) {
+  async createResearchCandidate({ sourceIds, discussion, fields: initial }) {
     const web = selectedWebSources(this, sourceIds);
     const message = discussion ? await this.readResearchDiscussion(discussion) : null;
     const sources = [...new Map([...web, ...(message?.webSources || [])].map(row => [row.url, row])).values()].slice(0, 4);
@@ -135,7 +135,7 @@ export const researchMethods = {
     const title = message ? `${message.source.title.slice(0, 78)} · 讨论摘录` : sources[0].query.slice(0, 90);
     const fields = { title, body: message?.source.excerpt || '', category: '待分类',
       nature: message ? 'fiction' : 'historical', fromChapter: null, toChapter: null };
-    const candidate = { schema: 1, id, workId: this.project.id, status: 'pending', ...fields, sources, createdAt: time, updatedAt: time };
+    const candidate = { schema: 1, id, workId: this.project.id, status: 'pending', ...(initial?editFields(initial):fields), sources, createdAt: time, updatedAt: time };
     return writeCandidate(this, candidate, candidatePath(id), null);
   },
 

@@ -1,0 +1,77 @@
+.neon-review {
+  width: 100%;
+  min-width: 0;
+  margin: 5px 0 12px;
+}
+
+.neon-review-card {
+  color: var(--studio-ink);
+  background: var(--studio-paper);
+  border: 1px solid var(--studio-line);
+  border-radius: 12px;
+}
+
+.neon-review-card summary {
+  padding: 12px 14px;
+  cursor: pointer;
+}
+
+.neon-review-card summary span {
+  margin-inline-start: 8px;
+  color: var(--studio-muted);
+  font-size: 0.9em;
+}
+
+.neon-review-blocks {
+  max-height: min(38vh, 420px);
+  padding: 0 15px 4px;
+  margin: 0;
+  overflow-y: auto;
+}
+
+.neon-review-blocks > div {
+  padding: 8px 0 10px;
+  border-top: 1px solid var(--studio-line);
+}
+
+.neon-review-blocks dt {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.neon-review-blocks dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.neon-review-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 13px;
+  border-top: 1px solid var(--studio-line);
+}
+
+.neon-review-controls small {
+  color: var(--studio-muted);
+}
+
+.neon-review-controls button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.neon-review-error {
+  margin: 0;
+  padding: 0 13px 11px;
+  color: var(--studio-danger, var(--studio-ink));
+}
+
+.neon-review-reply h4 {
+  margin: 13px 0 5px;
+  font-size: inherit;
+}

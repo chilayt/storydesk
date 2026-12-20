@@ -271,7 +271,10 @@ const issueKey = issue => JSON.stringify([issue.category, issue.title, issue.det
 
 export const bookReviewMethods = {
   async getBookReview() {
-    const { report } = await readReport(this);
+    const prior = running.get(this);
+    let { report } = await readReport(this);
+    // Do not combine an in-flight snapshot with a later idle flag.
+    if (prior && prior !== running.get(this)) ({ report } = await readReport(this));
     if (!report) return null;
     const active = running.has(this);
     const current = new Map(this.documents.map(doc => [doc.id, doc.hash]));

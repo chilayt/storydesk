@@ -49,10 +49,10 @@ try {
   let state = await call('summary');
   const workId = state.id;
   assert.equal(state.settings.ai.enabled, false);
-  assert.equal(state.settings.memlayer.enabled, true);
+  assert.equal((await call('memlayerStatus',{},workId)).enabled, true);
   assert.ok(state.documents.some(d => d.kind === 'chapter' && d.chapter === 1));
   assert.ok(state.characters.some(c => c.name === '林岚'));
-  const bridgeBase = state.settings.memlayer.baseUrl;
+  const bridgeBase = (await call('memlayerStatus',{},workId)).baseUrl;
   let health;
   for (let attempts=0; attempts<35 && !health; attempts++) {
     try { health = await (await fetch(bridgeBase + '/health')).json(); } catch { await delay(150); }
@@ -63,16 +63,23 @@ try {
   assert.equal((await call('memlayerStatus', {}, workId)).status, 'empty');
   checks.push('干净配置启动虚构示例，读到正文和人物；内置 MemLayer 0.3.1 自启，使用独立本地库。');
 
-  const showSettings = () => button('作品设置').click();
-  const returnToStudio = () => button('返回创作空间').click();
-  await showSettings();
+  const showSettings = async provider => {
+    await button('本机作者菜单').click();
+    await button('作品设置').click();
+    await button('添加模型').click();
+    await label('提供商').selectOption(provider);
+  };
+  const returnToStudio = () => button('创作空间').click();
+  await showSettings('custom');
   await label('服务地址').fill(A);
-  await label('模型名').fill('fixture-a');
+  await label('模型 ID').fill('fixture-a');
   await label('API 密钥').fill(demoKey);
-  await page.getByRole('checkbox', { name: '启用模型连接', exact: true }).check();
+  await page.getByRole('checkbox', { name: '启用后台模型连接', exact: true }).check();
   assert.equal(await page.getByLabel('连接类型', { exact: true }).count(), 0);
   assert.equal(await button('保存并测试连接').isEnabled(), true);
   await button('保存设置').click();
+  await button('添加模型').waitFor();
+  await button('编辑 自定义 HTTPS API').click();
   await button('清除密钥').waitFor();
   assert.equal((await call('keyStatus', {baseUrl: A}, workId)).authorized, true);
   await returnToStudio();
@@ -84,10 +91,12 @@ try {
   await send('讨论这个虚构电台的第一章。');
   assert.deepEqual((await requests()).at(-1), { url: A + '/chat/completions', token: 'Bearer ' + demoKey, model: 'fixture-a' });
 
-  await showSettings();
+  await showSettings('local');
+  await label('设为当前后台连接').check();
   await label('服务地址').fill(B);
-  await label('模型名').fill('fixture-b');
+  await label('模型 ID').fill('fixture-b');
   await button('保存设置').click();
+  await button('添加模型').waitFor();
   let localStatus;
   for (let i = 0; i < 60; i++) {
     localStatus = await call('keyStatus', {baseUrl:B}, workId);

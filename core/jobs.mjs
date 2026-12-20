@@ -8,6 +8,9 @@ import { gateQuotationStyle, GATE_POLICY_VERSION } from './gate.mjs';
 import { assertReviewCurrent, recordDecision } from './review.mjs';
 import { chapterReviewEntries, isRecordedEvent } from './chapter-review.mjs';
 import { prepareDraftPublication, registerDraftPublication } from './drafts.mjs';
+import {questionsAt} from './hook-questions.mjs';
+import {archiveProfile,subscriptionExtraction,archiveConcerns} from './archive-channel.mjs';
+import {effectiveFacts,factMeta} from './continuity-state.mjs';
 import { recordSourceMove } from './source-lifecycle.mjs';
 
 const copy = v => structuredClone(v);
@@ -16,7 +19,15 @@ const fingerprint = f => JSON.stringify([f.source_document_id, f.source_hash, f.
 const safeLine = s => String(s).replace(/[\r\n]+/g, ' ').replaceAll('|', '｜');
 
 export const jobMethods = {
-  async confirmRevision({ documentId, sourceHash, kind = 'prose', sceneId = null, independentReason = '', reviewPlot = false, publishDraft = false }) {
+  async proposalConcerns({proposalId}){
+    const p=this.project.proposals.find(item=>item.id===proposalId);
+    if(!p||p.status!=='pending'||p.operation==='withdraw')return [];
+    await assertReviewCurrent(this,p);
+    return archiveConcerns(this,p.fact);
+  },
+  async confirmRevision({ documentId, sourceHash, kind = 'prose', sceneId = null, independentReason = '', reviewPlot = false, publishDraft = false,archiveChannel }) {
+    if(archiveChannel&&(kind!=='prose'||!['neon','codex'].includes(archiveChannel)))throw new AppError('VALIDATION','请为正文选择可用归档通路。');
+    const backend=archiveProfile(this,{archiveChannel});
     if (!['prose', 'plan', 'ruling', 'baseline'].includes(kind)) throw new AppError('VALIDATION', '确认类型无效');
     const d = await this.snapshotDocument(this.doc(documentId));
     if (d.hash !== sourceHash) throw new AppError('CONFLICT', '当前文件与所确认的版本不同，请重新打开');
@@ -33,10 +44,8 @@ export const jobMethods = {
     if (kind === 'prose') {
       const check = [...this.project.checks].reverse().find(c => c.documentId === documentId && c.sourceHash === d.hash);
       if (!check || !['passed', 'not_required'].includes(check.status)) throw new AppError('NEEDS_GATE', '请先完成当前稿件的检查');
+      if (check.quotationStyle === 'any' && await gateQuotationStyle(this.store, this.gateConfiguration()) === 'chinese') throw new AppError('NEEDS_GATE','作品引号规则已更新，请重新运行当前版本检查');
       if (check.gatePolicyVersion !== GATE_POLICY_VERSION) throw new AppError('NEEDS_GATE', '承接规则已改为提醒，请重新运行当前版本检查');
-      if (check.quotationStyle === 'any' && await gateQuotationStyle(this.store, this.gateConfiguration()) === 'chinese') {
-        throw new AppError('NEEDS_GATE', '作品引号规则已更新，请重新运行当前版本检查');
-      }
       gateCheck = check;
       if (check.carry) {
         let currentHash = null;
@@ -45,6 +54,7 @@ export const jobMethods = {
       }
       if (check.scriptHash) { const b = await this.store.read(this.project.settings.gate.script); if (!b || hash(b) !== check.scriptHash) throw new AppError('NEEDS_GATE', '门禁规则已经改变，请重新检查'); }
       for (const dependency of check.dependencies || []) { let b; try { b = await fs.readFile(dependency.path); } catch { throw new AppError('NEEDS_GATE', '门禁依赖缺失，请重新检查'); } if (hash(b) !== dependency.hash) throw new AppError('NEEDS_GATE', '词表或检查规则已经改变，请重新检查'); }
+      await this.requireManuscriptSimileQuota(d, sceneId);
       obligations = await this.obligationGate({documentId,sceneId});
       if (!obligations.passed) throw new AppError('OBLIGATION_REVIEW', '本版本的场景义务尚未逐项处理，请在场景与核对中完成检查或作者裁定', {cards:obligations.cards});
     }
@@ -54,20 +64,24 @@ export const jobMethods = {
     if (existing && !release) {
       if(kind==='prose'&&(JSON.stringify(existing.obligationChecks||[])!==JSON.stringify(obligationRefs)||existing.gateCheckId!==gateCheck?.id)){const next=copy(this.project);Object.assign(next.approvals.find(a=>a.id===existing.id),{obligationChecks:obligationRefs,obligation_reviewed_at:stamp(),gateCheckId:gateCheck?.id,carryReview});await this.commit('作者复核本版本检查与提醒',[],next);existing=this.project.approvals.find(a=>a.id===existing.id);}
       const job = this.project.jobs.find(j => j.approvalId === existing.id);
-      if (job && ['completed', 'partial', 'running', 'queued'].includes(job.status)) return { approval: existing, job };
-      if (job) { await this.restartJob({ jobId: job.id }); return { approval: existing, job }; }
+      if (job && ['completed', 'partial', 'running', 'queued', 'paused'].includes(job.status)) return { approval: existing, job };
+      if (job) { await this.restartJob({ jobId: job.id,archiveChannel }); return { approval: existing, job }; }
     }
     const approval = existing ? { ...existing, obligationChecks: obligationRefs, gateCheckId: gateCheck?.id, carryReview }
       : { id: uid('approval'), work_id: this.project.id, documentId, sourceHash: d.hash, snapshot: d.snapshot, kind, sceneId, start: scene?.start ?? 0, end: scene?.end ?? d.text.length, author: '作者', confirmed_at: stamp(), status: 'active', independentReason, obligationChecks:obligationRefs, gateCheckId:gateCheck?.id, carryReview };
     const previousJob = release && existing && this.project.jobs.find(j => j.approvalId === existing.id);
+    const startWaiting=!!(previousJob&&previousJob.status==='waiting_config'&&archiveChannel&&!previousJob.rawResultHash);
     const job = previousJob || { id: uid('job'), approvalId: approval.id, documentId, sourceHash: d.hash, mode: kind === 'ruling' ? 'baseline' : kind,
-      status: this.agentProfile().enabled ? 'queued' : 'waiting_config', versionState: 'current', pending: 0, obsoletePending: 0,
+      ...(archiveChannel?{archiveChannel,archiveModel:backend.model}:{}),
+      status: backend.enabled ? 'queued' : 'waiting_config', versionState: 'current', pending: 0, obsoletePending: 0,
       created_at: stamp(), completedChunks: 0, totalChunks: 0, usage: { total_tokens: 0 }, error: null };
-    if (!previousJob && kind === 'prose' && (reviewPlot === true || release)) job.reviewPlot = true;
+    if (!previousJob && kind === 'prose' && (reviewPlot === true || release || archiveChannel)) job.reviewPlot = true;
     const next = copy(this.project);
     if (!existing) next.approvals.push(approval);
     else if (release) next.approvals[next.approvals.findIndex(row => row.id === existing.id)] = approval;
     if (!previousJob) next.jobs.push(job);
+    if(startWaiting)Object.assign(next.jobs.find(j=>j.id===job.id),{archiveChannel,archiveModel:backend.model,
+      reviewPlot:true,status:'queued',error:null});
     const changes = [];
     if (release) {
       registerDraftPublication(next, d, approval, release.target);
@@ -76,50 +90,91 @@ export const jobMethods = {
         { path: d.path, expectedHash: d.hash, bytes: release.bytes });
     }
     await this.commit(release ? '发布草稿为正文' : kind === 'prose' ? '作者确认稿件版本' : '作者确认设计或设定材料', changes, next);
-    if (!previousJob && job.status === 'queued') setTimeout(() => this.executeJob(job.id).catch(e => this.notify({ type: 'warning', message: e.message })), 0);
-    return { approval, job, ...(release ? { publication: next.chapterPublications[d.id] } : {}) };
+    if (startWaiting||!previousJob && job.status === 'queued') setTimeout(() => this.executeJob(job.id).catch(e => this.notify({ type: 'warning', message: e.message })), 0);
+    return { approval, job:startWaiting?next.jobs.find(j=>j.id===job.id):job, ...(release ? { publication: next.chapterPublications[d.id] } : {}) };
   },
-  async restartJob({ jobId, forceAnalysis = false }) {
+  async restartJob({ jobId, forceAnalysis = false,archiveChannel }) {
     const job = this.project.jobs.find(j => j.id === jobId); if (!job) throw new AppError('NOT_FOUND', '任务不存在');
     const currentDoc = this.documents.find(d => d.id === job.documentId), currentBytes = currentDoc && await this.store.read(currentDoc.path);
     if (!currentBytes || hash(currentBytes) !== job.sourceHash) throw new AppError('STALE_REVIEW', '这是旧版本归档任务，已保留在章节历史中；请确认当前版本后处理对应的新任务');
-    if (this.controllers.has(jobId)) return job;
-    if (!this.agentProfile().enabled && (forceAnalysis||!job.rawResultAvailable)) throw new AppError('AI_CONFIG', '请先在设置中启用后台模型');
+    if (this.controllers.has(jobId)) throw new AppError('BUSY','上一次归档尚未结束，请稍后再试。');
+    if (job.status==='queued') return job;
+    if(archiveChannel&&archiveChannel!==job.archiveChannel){
+      if(job.mode!=='prose'||job.status!=='waiting_config'||job.rawResultHash)throw new AppError('CONFLICT','仅能为尚未提交的正文任务选归档通路。');
+      const selected=archiveProfile(this,{archiveChannel});
+      Object.assign(job,{archiveChannel,archiveModel:selected.model,reviewPlot:true});
+    }
+    if (!archiveProfile(this,job).enabled && (forceAnalysis||!job.rawResultAvailable)) throw new AppError('AI_CONFIG', '请先在设置中启用后台模型');
     if (['completed', 'partial'].includes(job.status)) throw new AppError('DUPLICATE', '该版本已处理，请在待核对项中处理剩余内容');
     job.status = 'queued'; job.error = null; job.errorCode=null;job.diagnostics=null;job.forceAnalysis=!!forceAnalysis;await this.persist();
     setTimeout(() => this.executeJob(job.id).catch(e => this.notify({ type: 'warning', message: e.message })), 0); return job;
   },
+  async pauseJob({ jobId }) {
+    const job = this.project.jobs.find(j => j.id === jobId);
+    if (!job) throw new AppError('NOT_FOUND', '任务不存在');
+    if (job.status === 'paused') return job;
+    if (!['queued','running'].includes(job.status)) throw new AppError('BUSY', '只可暂停排队中或正在分析的任务。');
+    const controller = this.controllers.get(jobId);
+    if (controller) {
+      controller.pauseRequested = true;
+      job.pauseRequested = true;
+    } else job.status = 'paused';
+    await this.persist();
+    this.notify({ type:'job', job });
+    return job;
+  },
   async cancelJob({ jobId }) {
     const job = this.project.jobs.find(j => j.id === jobId); if (!job) throw new AppError('NOT_FOUND', '任务不存在');
     if (job.status === 'applying') throw new AppError('COMMITTING', '当前批次正在落盘，完成后可以撤销');
+    if (!['running','queued','paused','waiting_config'].includes(job.status)) throw new AppError('BUSY','任务已经结束。');
+    delete job.pauseRequested;
     this.controllers.get(jobId)?.abort(); job.status = 'cancelled'; job.error = '作者取消'; await this.persist(); return job;
   },
+  async yieldArchiveForChat(){
+    if(this.foregroundWaiting||this.controllers.size!==1)return;
+    const [id,c]=this.controllers.entries().next().value;
+    if(!c.archiveDone||!this.project.jobs.some(j=>j.id===id))return;
+    this.foregroundWaiting=true;
+    c.yieldRequested=true;
+    try{await c.archiveDone.promise;}
+    finally{this.foregroundWaiting=false;}
+    const next=this.project.jobs.find(j=>j.status==='queued');
+    if(next&&!this.closing)setTimeout(()=>this.executeJob(next.id).catch(e=>this.notify({type:'warning',message:e.message})),0);
+  },
   async executeJob(jobId) {
-    if (this.closing || this.controllers.size) { return; }
+    if (this.closing || this.controllers.size || this.foregroundWaiting) { return; }
     const job = this.project.jobs.find(j => j.id === jobId); if (!job || job.status !== 'queued') return;
     const approval = this.project.approvals.find(a => a.id === job.approvalId);
     const controller = new AbortController(); this.controllers.set(jobId, controller); let memoryRun = null;
+    controller.archiveDone=Promise.withResolvers();
+    const checkStop = () => {
+      if (controller.signal.aborted) throw new AppError('CANCELLED', '任务已取消');
+      if (controller.pauseRequested) throw new AppError('PAUSED', '已暂停，已完成的分析片段保留。');
+      if (controller.yieldRequested) throw new AppError('YIELD','已保存当前进度，让前台对话先执行。');
+    };
     try {
       const doc = this.doc(job.documentId); const bytes = await this.store.read(approval.snapshot);
+      const current=await this.store.read(doc.path);
+      if(!current||hash(current)!==job.sourceHash)throw new AppError('CONFLICT','归档前原稿已变化，未发送旧稿。');
       if (!bytes || hash(bytes) !== job.sourceHash) throw new AppError('SOURCE', '已确认源版本的快照缺失或损坏');
       const allText = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '');
       const source = allText.slice(approval.start, approval.end);
       const cached=await loadExtraction(this,job,approval);
       const characters = copy(this.project.characters.filter(c => c.status !== 'merged'));
       const related = characters.filter(c => [c.name, ...c.aliases].some(n => n && source.includes(n)));
-      const profile = this.agentProfile();profile.sessionId ||= jobId.slice(jobId.indexOf('_')+1);
+      const profile = archiveProfile(this,job);profile.sessionId ||= jobId.slice(jobId.indexOf('_')+1);
       const today = stamp().slice(0, 10);
       const usedToday = [...this.project.jobs, ...(this.project.aiAssistanceUsage || [])].filter(j => j.id !== jobId && j.created_at.startsWith(today)).reduce((sum, j) => sum + (j.usage?.total_tokens || 0), 0);
       const sourceHeads = cached?.sourceHeads||Object.fromEntries(this.documents.map(d => [d.id, d.hash]));
       const relatedNames = related.map(c => c.name);
-      const prior = job.reviewPlot ? this.visibleFacts(doc.chapter - 1).filter(f => !f.eventStale && ['occurred', 'ruling'].includes(f.layer)) : [];
+      const prior = job.reviewPlot ? effectiveFacts(this,doc.chapter-1).filter(f=>!f.historical&&f.channel!=='reader') : [];
       const context = related.slice(0, 10).map(c => ({ id: c.id, baseline: this.baselines[c.id]?.fields?.slice(0, 3).map(f => ({ field: f.field, value: String(f.value).slice(0, 220) })),
-        ...(job.reviewPlot ? { current: prior.filter(f => f.entity_id === c.id).slice(-5).map(f => ({ field: f.field, value: textValue(f.value).slice(0, 180) })) }
+        ...(job.reviewPlot ? { current: prior.filter(f => f.entity_id === c.id).slice(0,5).map(f => ({...factMeta(f),field: f.field, value: textValue(f.value).slice(0, 180) })) }
           : { notes: this.documents.find(d => d.id === c.primarySourceId)?.text.slice(0, 250) || '' }) }));
       const hooks = job.reviewPlot ? this.records.filter(r => r.kind === 'hook' && !r.damaged && !r.externalPending && !['paid_off', 'abandoned'].includes(r.status))
         .filter(r => !r.details?.introducedChapter || r.details.introducedChapter <= doc.chapter)
         .sort((a, b) => Number(source.includes(b.title)) - Number(source.includes(a.title)))
-        .slice(0, 10).map(r => ({ id: r.id, title: r.title, status: r.status })) : null;
+        .slice(0, 10).map(r => ({ id: r.id, title: r.title, status: r.status,questions:questionsAt(r.details,doc.chapter) })) : null;
       const chunkLimit = Math.min(6000, Math.max(1400, Math.floor(profile.maxOutputTokens * 0.6)));
       let chunks = splitSource(source, chunkLimit);
       if (job.mode === 'prose' && !approval.sceneId) {
@@ -137,22 +192,26 @@ export const jobMethods = {
         for(const p of extraction.parts)ranges=ranges.flatMap(r=>p.end<=r.start||p.start>=r.end?[r]:[{start:r.start,end:Math.max(r.start,p.start)},{start:Math.min(r.end,p.end),end:r.end}].filter(r=>r.end>r.start));
         chunks=ranges.flatMap(r=>splitSource(allText.slice(r.start,r.end),chunkLimit).map(c=>({start:r.start-approval.start+c.start,text:c.text})));
       }
+      checkStop();
+      if(chunks.length && cached?.parts.length && cached.model!==profile.model)
+        throw new AppError('MODEL_CHANGED','上次分析使用了其他模型。请切回原模型继续，或明确选择重新调用模型分析。');
       if(chunks.length&&!profile.enabled)throw new AppError('AI_CONFIG','本地结果尚未完整，请启用模型完成剩余分段');
       if(chunks.length&&usedToday>=profile.dailyTokenLimit)throw new AppError('BUDGET','已达到今日Token上限，未发送剧情');
-      const key=chunks.length?await this.getKey(profile):'';
-      if (chunks.length) memoryRun = await this.exclusive(() => this.beginMemoryRun({ taskId: jobId, task: 'extraction', documentId: doc.id, sourceHash: job.sourceHash, sceneId: approval.sceneId || null, characterIds: related.map(c => c.id), chapter: doc.chapter }));
+      const key=chunks.length&&!job.archiveChannel?await this.getKey(profile):'';
+      if (chunks.length&&!job.archiveChannel) memoryRun = await this.exclusive(() => this.beginMemoryRun({ taskId: jobId, task: 'extraction', documentId: doc.id, sourceHash: job.sourceHash, sceneId: approval.sceneId || null, characterIds: related.map(c => c.id), chapter: doc.chapter }));
       await this.exclusive(async () => { const live = this.project.jobs.find(j => j.id === jobId); live.status = 'running'; live.started_at = stamp(); live.totalChunks = chunks.length+extraction.parts.length; live.completedChunks = extraction.parts.length; live.relatedNames = relatedNames;live.reusedChunks=extraction.parts.length; await this.persist(); this.notify({ type: 'job', job: live }); });
       let totalTokens = Number(job.usage?.total_tokens) || 0;
       if(!cached)await saveExtraction(this,job,extraction,{fresh:true});
       for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
         const chunk = chunks[chunkIndex];
-        if (controller.signal.aborted) throw new AppError('CANCELLED', '任务已取消');
+        checkStop();
         const messages = buildPrompt(chunk.text, related, context, job.mode, memoryRun?.selected || [], hooks);
         const estimated = messages.reduce((n, m) => n + m.content.length * 2, 0) + profile.maxOutputTokens;
         if (totalTokens + estimated > profile.maxTokensPerJob || usedToday + totalTokens + estimated > profile.dailyTokenLimit) throw new AppError('BUDGET', '本次分析将超过所设Token上限，已停止；正式资料未改变');
         let result;
-        try { result = await requestModel(profile, key, messages, { signal: controller.signal, beforeRequest: ({ attempt }) => this.exclusive(() => this.noteMemoryRequest({ runId: memoryRun.id, start: approval.start + chunk.start, end: approval.start + chunk.start + chunk.text.length, attempt })), ...(this.fetcher ? { fetcher: this.fetcher } : {}) }); }
+        try { result = job.archiveChannel?await subscriptionExtraction(this,job,profile,messages,controller,checkStop):await requestModel(profile, key, messages, { signal: controller.signal, beforeRequest: ({ attempt }) => this.exclusive(() => { checkStop(); return this.noteMemoryRequest({ runId: memoryRun.id, start: approval.start + chunk.start, end: approval.start + chunk.start + chunk.text.length, attempt }); }), ...(this.fetcher ? { fetcher: this.fetcher } : {}) }); }
         catch (e) {
+          if(['PAUSED','YIELD'].includes(e.code))throw e;
           const charged = e.details?.requestSent===false?0:Number(e.details?.usage?.total_tokens) || estimated; totalTokens += charged; e._usageAccounted = true;
           await this.exclusive(async()=>{const live=this.project.jobs.find(j=>j.id===jobId);live.usage={total_tokens:totalTokens,estimated:!e.details?.usage?.total_tokens};await this.persist();});
           if ((e.code === 'AI_TRUNCATED' || e.code === 'AI_EMPTY' && e.details?.hasReasoning) && chunk.text.length > 1000) {
@@ -178,12 +237,18 @@ export const jobMethods = {
       await this.exclusive(async()=>{const live=this.project.jobs.find(j=>j.id===jobId);live.evidenceSummary=summary;live.diagnostics={stage:'evidence',...summary};await this.persist();});
       await atomicJson(await this.store.resolve(`_创作管理/任务/${jobId}.json`), { snapshot: { ...snapshot, characters: characters.map(c => ({ id: c.id, name: c.name, status: c.status })) }, events, evidenceSummary:summary, created_at: stamp(), model: extraction.model });
       await this.exclusive(async () => {
+        checkStop();
         const live = this.project.jobs.find(j => j.id === jobId); live.status = 'applying'; await this.persist();
         await this.applyAnalysis(jobId, events, snapshot);
       });
     } catch (e) {
       await this.exclusive(async () => {
         const current = this.project.jobs.find(j => j.id === jobId);
+        if(current) delete current.pauseRequested;
+        if(['PAUSED','YIELD'].includes(e.code) && current && current.versionState==='current' && !controller.signal.aborted){
+          current.status=controller.pauseRequested?'paused':'queued'; current.error=null; current.errorCode=null;
+          await this.persist(); this.notify({type:'job',job:current}); return;
+        }
         if (e.code === 'RECOVERY_REQUIRED') { this.recovery = await this.store.recover(false); this.notify({ type: 'warning', message: e.message }); }
         else if (current) { current.status = current.versionState && current.versionState !== 'current' ? 'superseded' : e.code === 'CANCELLED' ? 'cancelled' : e.code === 'CONFLICT' ? 'stale' : 'failed'; current.error = e.message; current.errorCode = e.code || 'ERROR'; current.diagnostics = e.details || null; if (!e._usageAccounted && e.details?.usage?.total_tokens) current.usage = { total_tokens: (current.usage?.total_tokens || 0) + Number(e.details.usage.total_tokens), estimated: false }; await this.persist(); this.notify({ type: 'job', job: current }); }
       });
@@ -191,6 +256,8 @@ export const jobMethods = {
       try { if (memoryRun) await this.exclusive(() => this.finishMemoryRun({ runId: memoryRun.id, status: this.project.jobs.find(j => j.id === jobId)?.status || 'interrupted' })); }
       finally {
       this.controllers.delete(jobId);
+      controller.archiveDone.resolve();
+      this.exploration?.kick();
       const next = this.project.jobs.find(j => j.status === 'queued');
       if (next && !this.closing) setTimeout(() => this.executeJob(next.id).catch(() => {}), 0);
       }
@@ -283,7 +350,7 @@ export const jobMethods = {
     if (!this.project.protectedFiles?.[rp]) changes.push({ path: rp, expectedHash: rb ? hash(rb) : null, text: `# 关系索引\n\n${rels.map(f => `- ${this.project.characters.find(c => c.id === f.entity_id)?.name || f.entity_id} → ${this.project.characters.find(c => c.id === f.value.otherId)?.name || f.value.otherId}：${safeLine(textValue(f.value))}（${f.event}，${f.id}）`).join('\n') || '尚无确认关系。'}` });
     return changes;
   },
-  async resolveProposal({ proposalId, resolution, value, entityId, expectedSourceHash, evidenceQuote, reconsider = false, expectedRevision }) {
+  async resolveProposal({ proposalId, resolution, value, entityId, expectedSourceHash, evidenceQuote, reconsider = false, expectedRevision,reviewAcknowledged=false }) {
     const proposal = this.project.proposals.find(p => p.id === proposalId); if (!proposal) throw new AppError('NOT_FOUND', '核对项不存在');
     await assertReviewCurrent(this, proposal);
     if (proposal.status !== 'pending' && !(reconsider && ['accepted','rejected'].includes(proposal.status))) throw new AppError('NOT_FOUND', '此项已处理或已撤回，请刷新记录');
@@ -291,6 +358,8 @@ export const jobMethods = {
     if (reconsider && proposal.operation === 'withdraw' && proposal.status === 'accepted') throw new AppError('VALIDATION', '已撤回的旧事实不能直接恢复为新版事实；请使用更正当前档案');
     if (reconsider && proposal.fact.status === 'baseline_recorded' && !['accept','edit'].includes(resolution)) throw new AppError('VALIDATION', '已写入的基座请明确填写修正值，不能仅改变核对状态');
     if (!['accept', 'reject', 'belief', 'plan', 'edit'].includes(resolution)) throw new AppError('VALIDATION', '处理方式无效');
+    if(resolution==='accept'&&reviewAcknowledged!==true&&(await this.proposalConcerns({proposalId})).length)
+      throw new AppError('REVIEW_REQUIRED','这段证据另有主审疑点，请核对原句后确认或改为人物认知。');
     if (resolution !== 'reject' && this.project.chapterReviews?.some(row => row.kind === 'event' && row.eventId === proposal.eventId && row.status === 'pending')) {
       throw new AppError('VALIDATION', '请先在剧情总览核对关联事件');
     }
